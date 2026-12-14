@@ -361,6 +361,91 @@ class ScoringStandardTests(unittest.TestCase):
         self.assertEqual((grade["status_label"], grade["verdict"], grade["tier"], grade["total_score"]),
                          ("台湾偏住宅", "PASS", "TIER_1_RESIDENTIAL", 98))
 
+    def test_ping0_falls_back_to_browser_on_timeout_and_http_error(self):
+        import asyncio
+        import httpx
+
+        class TimeoutClient:
+            async def get(self, url, **kwargs):
+                raise httpx.ReadTimeout("timed out")
+
+        class FakePingBrowser:
+            def __init__(self):
+                self.calls = []
+
+            async def read(self, url, ip):
+                self.calls.append((url, ip))
+                return {"status": "ok", "risk_pct": 12, "message": "由 Chrome 自动打开并读取。"}
+
+        browser = FakePingBrowser()
+        res = asyncio.run(app.fetch_site(TimeoutClient(), "https://ping0.cc/ip/1.1.1.1", "1.1.1.1", app.parse_ping0, browser))
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["risk_pct"], 12)
+        self.assertEqual(browser.calls, [("https://ping0.cc/ip/1.1.1.1", "1.1.1.1")])
+
+    def test_raw_score_and_cap_label_exposed_on_veto_and_cap(self):
+        node = sample("203.28.195.94", "AU")
+        node["sources"]["rdap"].update(country="AU", registry="APNIC", holder="Phoenix Business Solutions")
+        node["sources"]["ipinfo"].update(country="AU", asn="AS154329", asn_type="HOSTING", hosting=True)
+        node["sources"]["scamalytics"].update(country="AU", score=0, server="No")
+        node["sources"]["ping0"].update(risk_pct=23, native_type="原生 IP", ip_category="家庭宽带 IP",
+                                        shared_users="1 - 10", asn_history_count=4)
+        grade = grading(node)
+        self.assertEqual(grade["total_score"], 45)
+        self.assertGreater(grade["raw_score"], 45)
+        self.assertEqual(grade["cap_label"], "红线封顶")
+        analysis = app.node_analysis(app.normalize_node(node))
+        self.assertIn(f"原始 {grade['raw_score']} → 红线封顶", app.grade_label(analysis))
+
+    def test_thailand_and_vietnam_regions_supported(self):
+        self.assertEqual(app.window_region("泰国"), "TH")
+        self.assertEqual(app.window_region("越南"), "VN")
+        self.assertEqual(app.location_region("泰国 曼谷"), "TH")
+        self.assertEqual(app.location_region("越南 河内"), "VN")
+        self.assertEqual(app.registry_for("https://rdap.vnnic.vn/ip/163.227.2.149"), "APNIC")
+        self.assertIn("VN", app.address_regions("Ha Noi, VietNam"))
+        self.assertIn("TH", app.address_regions("Bangkok, Thailand"))
+
+    def test_parse_ippure_page_text_and_rdap_paste(self):
+        import json
+        sample_text = """
+        180.128.16.0
+        AS23932 - Internet Service Provider
+        180.128.16.0 - 180.128.17.255
+        人机流量比
+        human 66.55%
+        bot 33.45%
+        IPInfo.io
+        Thailand, Bangkok, Bangkok
+        IP来源
+        原生IP
+        IP属性
+        住宅IP
+        IPPure系数
+        1% 极度纯净
+        """
+        parsed = app.parse_ippure_page_text(sample_text, "180.128.16.0")
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed["fraud_score"], 1)
+        self.assertTrue(parsed["is_residential"])
+        self.assertFalse(parsed["is_broadcast"])
+        self.assertEqual(parsed["human_pct"], 66.55)
+        self.assertEqual(parsed["bot_pct"], 33.45)
+        self.assertEqual(parsed["asn"], "AS23932")
+        self.assertEqual(parsed["country_code"], "TH")
+
+        raw_rdap = {
+            "country": "TH",
+            "name": "WORLDINTH",
+            "startAddress": "180.128.0.0",
+            "endAddress": "180.128.255.255",
+            "links": [{"rel": "self", "href": "https://rdap.apnic.net/ip/180.128.0.0/16"}],
+            "entities": [{"roles": ["registrant"], "vcardArray": ["vcard", [["fn", {}, "text", "World Internetwork Corporation Co., Ltd"]]]}],
+        }
+        rdap = app.rdap_data(raw_rdap, "180.128.16.0")
+        self.assertEqual((rdap["status"], rdap["country"], rdap["registry"], rdap["name"]),
+                         ("ok", "TH", "APNIC", "WORLDINTH"))
+
 
 if __name__ == "__main__":
     unittest.main()

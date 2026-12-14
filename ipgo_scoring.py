@@ -74,7 +74,7 @@ REGISTRY_REGIONS = {
     "AFRINIC": set("ZA NG KE GH EG MA TN DZ UG TZ RW ET CM SN".split()),
 }
 REGISTRY_HOSTS = {
-    "APNIC": ("apnic.net", "jprs.jp", "nic.ad.jp", "twnic.tw", "nic.or.kr", "cnnic.cn"),
+    "APNIC": ("apnic.net", "jprs.jp", "nic.ad.jp", "twnic.tw", "nic.or.kr", "cnnic.cn", "vnnic.vn", "thnic.or.th"),
     "ARIN": ("arin.net",), "RIPE": ("ripe.net",),
     "LACNIC": ("lacnic.net", "registro.br"), "AFRINIC": ("afrinic.net",),
 }
@@ -108,6 +108,18 @@ RESIDENTIAL = {
         (("optimum", "altice usa", "cablevision"), ("optonline.net", "cv.net")),
         (("centurylink", "lumen", "qwest"), ("qwest.net", "centurylink.net")),
     ),
+    "TH": (
+        (("advanced wireless network", "ais fibre", "ais broadband"), ("aisfibre.com", "ais.co.th")),
+        (("true internet", "true online", "true corporation"), ("asianet.co.th", "trueinternet.co.th")),
+        (("triple t broadband", "3bb", "jasmine internet"), ("3bb.co.th", "tttmaxnet.com")),
+        (("national telecom", "tot public", "cat telecom"), ("totbb.net", "cattelecom.com")),
+    ),
+    "VN": (
+        (("vietnam posts and telecommunications", "vnpt"), ("vnpt.vn",)),
+        (("viettel group", "viettel corporation", "viettel telecom"), ("viettel.vn", "vietteltelecom.vn")),
+        (("fpt telecom",), ("fpt.vn", "fpt.net")),
+        (("cmc telecom",), ("cmctelecom.vn",)),
+    ),
 }
 ADDRESS_MARKERS = {
     "SG": ("singapore", "新加坡", "jalan besar", "ang mo kio"),
@@ -122,13 +134,15 @@ ADDRESS_MARKERS = {
     "NL": ("netherlands", "amsterdam", "荷兰", "荷蘭"),
     "KR": ("south korea", "seoul", "韩国", "韓國"),
     "AU": ("australia", "sydney", "澳大利亚", "澳洲"),
+    "TH": ("thailand", "bangkok", "chiang mai", "nonthaburi", "泰国", "泰國", "曼谷"),
+    "VN": ("vietnam", "viet nam", "hanoi", "ha noi", "ho chi minh", "da nang", "越南", "河内", "河內", "胡志明"),
     "UY": ("uruguay", "montevideo", "乌拉圭"),
 }
 US_STATE_ZIP_RE = re.compile(
     r"\b(?:AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|DC)\s+\d{5}(?:-\d{4})?\b"
 )
 COUNTRY_CALLING_CODES = {"SG": "65", "TW": "886", "HK": "852", "JP": "81", "KR": "82",
-                         "CN": "86", "US": "1", "CA": "1", "GB": "44", "AU": "61", "DE": "49"}
+                         "TH": "66", "VN": "84", "CN": "86", "US": "1", "CA": "1", "GB": "44", "AU": "61", "DE": "49"}
 
 
 def text(value):
@@ -494,6 +508,7 @@ def score_ip(node, region_label):
     measured_max = sum(part["measured_max"] for part in breakdown.values())
     scoring_max = sum(part["max"] for part in breakdown.values() if part["score"] is not None)
     score = (subtotal * 200 + scoring_max) // (2 * scoring_max) if measured_max else None
+    raw_score = score
     provisional = bool(missing or not target)
 
     prefix = region_label if (target and (info_country == target or local_holder)) else ""
@@ -517,9 +532,12 @@ def score_ip(node, region_label):
         label = "资料不足"
     else:
         label = "普通线路"
+    cap_label = ""
     if vetoes:
         label = vetoes[0][0]
-        score = min(score, 45) if score is not None else None
+        if score is not None and score > 45:
+            score = 45
+            cap_label = "红线封顶"
 
     shared_raw = text(ping.get("shared_users"))
     shared_low = share_lower_bound(shared_raw)
@@ -528,14 +546,17 @@ def score_ip(node, region_label):
     if high_shared and not vetoes and score is not None:
         if score > 75:
             score = 75
+            cap_label = "高共享封顶"
         cap_reasons.append(f"Ping0 共享人数达到 1000+（{shared_raw}），存在高共享连坐风险，最高封顶 75 分并锁定为有条件通过。")
     is_hosting_ip = bool(hosting or idc or (not vetoes and label.endswith("机房托管")))
     if is_hosting_ip and not vetoes and score is not None and score > 70:
         score = 70
+        cap_label = "机房封顶"
         cap_reasons.append("检测到机房托管 / IDC 属性，最高封顶 70 分（第三梯队 · 有条件通过）。")
     is_broadcast_ip = bool(broadcast or (not vetoes and "广播" in label))
     if is_broadcast_ip and not vetoes and score is not None and score > 70:
         score = 70
+        cap_label = "广播封顶"
         cap_reasons.append("检测到广播 IP 属性，最高封顶 70 分（第三梯队 · 有条件通过）。")
 
     if vetoes or score is not None and score < 60:
@@ -551,7 +572,8 @@ def score_ip(node, region_label):
         verdict, verdict_text = "PASS", "符合验收条件"
     else:
         verdict, verdict_text, tier = "CONDITIONAL", "有条件通过", "TIER_3_HOSTING"
-    return {"ip": node["ip"], "target_region": target, "total_score": score, "tier": tier,
+    return {"ip": node["ip"], "target_region": target, "total_score": score, "raw_score": raw_score,
+            "cap_label": cap_label, "tier": tier,
             "is_vetoed": bool(vetoes), "veto_reasons": [reason for _, reason in vetoes],
             "high_shared": high_shared, "cap_reasons": cap_reasons, "status_label": label,
             "verdict": verdict, "verdict_text": verdict_text, "breakdown": breakdown,

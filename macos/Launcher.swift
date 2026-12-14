@@ -436,11 +436,19 @@ final class Launcher: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKU
                 decisionHandler(.allow)
             }
         } else {
-            if action.navigationType == .linkActivated && url.scheme == "https" {
+            if (action.navigationType == .linkActivated || action.targetFrame == nil) && url.scheme == "https" {
                 NSWorkspace.shared.open(url)
             }
             decisionHandler(.cancel)
         }
+    }
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let url = navigationAction.request.url, url.scheme == "https" {
+            NSWorkspace.shared.open(url)
+        }
+        return nil
     }
 
     func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {

@@ -59,7 +59,7 @@ ROUNDS = (
     ("rdap", "RDAP", "https://rdap.org/ip/"),
 )
 REGIONS = {"SG": "新加坡", "TW": "台湾", "HK": "香港", "US": "美国", "JP": "日本", "KR": "韩国",
-           "GB": "英国", "DE": "德国", "CA": "加拿大", "AU": "澳大利亚", "CN": "中国大陆"}
+           "TH": "泰国", "VN": "越南", "GB": "英国", "DE": "德国", "CA": "加拿大", "AU": "澳大利亚", "CN": "中国大陆"}
 GRADE_VERDICTS = {"PASS": "pass", "CONDITIONAL": "warn", "FAIL": "reject", "INCOMPLETE": "incomplete"}
 GRADE_TIERS = {"TIER_1_RESIDENTIAL": "第一梯队", "TIER_2_COMMERCIAL_ISP": "第二梯队",
                "TIER_3_HOSTING": "第三梯队", "TIER_4_REJECT": "第四梯队", "PENDING": "待补测"}
@@ -109,6 +109,18 @@ class NodeInput(BaseModel):
     accounts: str = Field(default="", max_length=600)
     protocol_note: str = Field(default="", max_length=300)
     batch_note: str = Field(default="", max_length=300)
+    skip_ping0: bool = False
+
+
+class ManualRDAP(BaseModel):
+    raw_json: str = Field(default="", max_length=250_000)
+    country: str = Field(default="", max_length=12)
+    registry: str = Field(default="", max_length=16)
+    name: str = Field(default="", max_length=120)
+    holder: str = Field(default="", max_length=200)
+    holder_address: str = Field(default="", max_length=240)
+    abuse_email: str = Field(default="", max_length=160)
+    network_description: str = Field(default="", max_length=240)
 
 
 class ManualPing(BaseModel):
@@ -147,6 +159,8 @@ class ManualIPPure(BaseModel):
     country_code: str = Field(default="", max_length=12)
     location: str = Field(default="", max_length=160)
     cf_score: Optional[int] = Field(default=None, ge=0, le=100, strict=True)
+    human_pct: Optional[float] = Field(default=None, ge=0, le=100)
+    bot_pct: Optional[float] = Field(default=None, ge=0, le=100)
     note: str = Field(default="", max_length=300)
 
 
@@ -294,6 +308,8 @@ def location_region(value):
         "DE": ("germany", "frankfurt", "berlin"),
         "CA": ("canada", "toronto", "vancouver"),
         "AU": ("australia", "sydney", "melbourne"),
+        "TH": ("thailand", "bangkok", "chiang mai", "泰國"),
+        "VN": ("vietnam", "viet nam", "hanoi", "ha noi", "ho chi minh"),
         "CN": ("china", "中国"),
     }
     return next((code for code, name in REGIONS.items()
@@ -559,21 +575,34 @@ def request_status(status):
     return result("error", f"来源返回 HTTP {status}。")
 
 
-async def fetch_json(client, url, parser):
-    try:
-        response = await client.get(url)
-        if response.status_code != 200:
-            return request_status(response.status_code)
-        data = response.json()
-        if not isinstance(data, dict):
+async def fetch_json(client, url, parser, attempts=2):
+    last_error = None
+    for attempt in range(attempts):
+        try:
+            response = await client.get(url)
+            if response.status_code != 200:
+                last_error = request_status(response.status_code)
+                if attempt + 1 < attempts and response.status_code >= 500:
+                    await asyncio.sleep(0.6)
+                    continue
+                return last_error
+            data = response.json()
+            if not isinstance(data, dict):
+                return result("error", "来源返回的格式无法读取。")
+            return parser(data, str(response.url))
+        except httpx.TimeoutException:
+            last_error = result("error", "来源响应超时。")
+            if attempt + 1 < attempts:
+                await asyncio.sleep(0.6)
+                continue
+        except httpx.RequestError:
+            last_error = result("error", "无法连接来源，请检查本机网络。")
+            if attempt + 1 < attempts:
+                await asyncio.sleep(0.6)
+                continue
+        except ValueError:
             return result("error", "来源返回的格式无法读取。")
-        return parser(data, str(response.url))
-    except httpx.TimeoutException:
-        return result("error", "来源响应超时。")
-    except httpx.RequestError:
-        return result("error", "无法连接来源，请检查本机网络。")
-    except ValueError:
-        return result("error", "来源返回的格式无法读取。")
+    return last_error or result("error", "无法获取来源结果。")
 
 
 def ipinfo_data(data, ip):
@@ -719,7 +748,7 @@ def rdap_data(data, ip, source_url=""):
                 phone = re.search(r"\+([0-9][0-9 ()-]*)", row[3])
                 if phone:
                     number = re.sub(r"\D", "", phone[1])
-                    for code in ("1", "44", "49", "61", "65", "81", "82", "86", "852", "886"):
+                    for code in ("1", "44", "49", "61", "65", "66", "81", "82", "84", "86", "852", "886"):
                         if number.startswith(code) and len(number) >= len(code) + 6:
                             phone_codes.add(code)
     registered_at = next((event.get("eventDate") for event in (data.get("events") or [])
@@ -888,10 +917,13 @@ def classify_chrome_script_error(stderr_text):
             "macOS 未授权 ipgo 控制 Chrome：请到「系统设置 → 隐私与安全性 → 自动化」"
             "中允许 ipgo 控制 Google Chrome 后重试。"
         )
-    if any(token in lower for token in ("javascript", "applescript", "视图", "开发者")):
+    if any(token in lower for token in (
+        "turned off", "已关闭", "allow javascript from apple events",
+        "允许 apple 事件中的 javascript", "?p=applescript",
+    )):
         return (
             "Chrome 未开启 AppleScript 读取权限：请在 Google Chrome 顶部菜单点击"
-            "「视图 → 开发者 → 允许 Apple 事件中的 JavaScript」，勾选后重新检测。"
+            "「查看 → 开发者 → 允许 Apple 事件中的 JavaScript」，勾选后重新检测。"
         )
     return ""
 
@@ -912,13 +944,13 @@ async def read_playwright_page(browser, url, ip):
 
     page = await browser.new_page()
     try:
-        response = await page.goto(url, wait_until="domcontentloaded", timeout=8000)
+        response = await page.goto(url, wait_until="domcontentloaded", timeout=20000)
         if response and response.status != 200:
             return request_status(response.status)
         try:
             await page.locator(".line").filter(has_text="风控值").filter(
                 has_text=re.compile(r"\b\d{1,3}\s*%")
-            ).first.wait_for(timeout=12000)
+            ).first.wait_for(timeout=15000)
         except PlaywrightError:
             pass
         soup = BeautifulSoup(await page.content(), "html.parser")
@@ -973,7 +1005,7 @@ class Ping0Browser:
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         try:
-            output, err_bytes = await asyncio.wait_for(process.communicate(), timeout=7)
+            output, err_bytes = await asyncio.wait_for(process.communicate(), timeout=12)
         except (asyncio.TimeoutError, asyncio.CancelledError):
             if process.returncode is None:
                 try:
@@ -1039,7 +1071,7 @@ class Ping0Browser:
                     raise RuntimeError("Chrome did not return a window ID")
                 self.window_id = window_id
             self.current_url = url
-            deadline = time.monotonic() + 16
+            deadline = time.monotonic() + 25
             verification = False
             while time.monotonic() < deadline:
                 state = await self.command("read", url)
@@ -1148,7 +1180,7 @@ class ScamalyticsBrowser:
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         try:
-            output, err_bytes = await asyncio.wait_for(process.communicate(), timeout=7)
+            output, err_bytes = await asyncio.wait_for(process.communicate(), timeout=12)
         except (asyncio.TimeoutError, asyncio.CancelledError):
             if process.returncode is None:
                 try:
@@ -1230,12 +1262,17 @@ async def read_chrome_scamalytics(url, ip):
 
 async def fetch_site(client, url, ip, parser, ping_browser=None):
     is_scam = parser is parse_scamalytics
+    is_ping0 = parser is parse_ping0
     attempts = 2 if is_scam else 1
-    req_headers = BROWSER_HEADERS if is_scam else None
+    req_headers = BROWSER_HEADERS if (is_scam or is_ping0) else None
+    req_timeout = httpx.Timeout(10.0, connect=6.0) if is_ping0 else None
     last_error = None
     for attempt in range(attempts):
         try:
-            response = await client.get(url, headers=req_headers)
+            kwargs = {"headers": req_headers}
+            if req_timeout is not None:
+                kwargs["timeout"] = req_timeout
+            response = await client.get(url, **kwargs)
             if response.status_code != 200:
                 last_error = request_status(response.status_code)
                 if is_scam and attempt + 1 < attempts and response.status_code >= 500:
@@ -1244,18 +1281,15 @@ async def fetch_site(client, url, ip, parser, ping_browser=None):
                 break
             soup = BeautifulSoup(response.text, "html.parser")
             challenged = is_challenge(soup)
-            if challenged and parser is not parse_ping0:
+            if challenged and not is_ping0:
                 last_error = result("blocked", "页面要求人工验证，可打开原站核对。")
                 break
             parsed = parser(soup, ip)
-            if parser is parse_ping0 and parsed["status"] == "error" and (challenged or soup.title):
-                if ping_browser:
-                    return await ping_browser.read(url, ip)
-                async with Ping0Browser() as browser:
-                    return await browser.read(url, ip)
-            if parsed["status"] == "ok" or not is_scam:
+            if parsed["status"] == "ok":
                 return parsed
             last_error = parsed
+            if not is_scam and not is_ping0:
+                return parsed
             break
         except httpx.TimeoutException:
             last_error = result("error", "来源响应超时。")
@@ -1267,6 +1301,11 @@ async def fetch_site(client, url, ip, parser, ping_browser=None):
             if attempt + 1 < attempts:
                 await asyncio.sleep(0.6)
                 continue
+    if is_ping0:
+        if ping_browser:
+            return await ping_browser.read(url, ip)
+        async with Ping0Browser() as browser:
+            return await browser.read(url, ip)
     if is_scam:
         chrome_result = await read_chrome_scamalytics(url, ip)
         if chrome_result and chrome_result["status"] in ("ok", "blocked"):
@@ -1274,10 +1313,118 @@ async def fetch_site(client, url, ip, parser, ping_browser=None):
     return last_error or result("error", "无法获取来源结果。")
 
 
-async def audit_sources(ip, ping_browser=None):
+def parse_ippure_page_text(page_text, ip):
+    lines = [line.strip() for line in (page_text or "").splitlines() if line.strip()]
+    if not any(matches_ip(line, ip) or ip in line for line in lines):
+        return None
+    fraud_score = None
+    is_residential = None
+    is_broadcast = None
+    human_pct = None
+    bot_pct = None
+    asn = ""
+    as_org = ""
+    location = ""
+    for i, line in enumerate(lines):
+        if not asn:
+            m_asn = re.match(r"^(AS\d+)\s*[-—–]\s*(.+)$", line, re.I)
+            if m_asn:
+                asn = normalize_asn_text(m_asn.group(1))
+                as_org = m_asn.group(2).strip()[:160]
+        if human_pct is None:
+            m_h = re.search(r"human\s+(\d+(?:\.\d+)?)\s*%", line, re.I)
+            if m_h:
+                human_pct = round(float(m_h.group(1)), 2)
+        if bot_pct is None:
+            m_b = re.search(r"bot\s+(\d+(?:\.\d+)?)\s*%", line, re.I)
+            if m_b:
+                bot_pct = round(float(m_b.group(1)), 2)
+        if line in ("IP来源", "IP Source") and i + 1 < len(lines):
+            nxt = lines[i + 1]
+            if "原生" in nxt or "native" in nxt.casefold():
+                is_broadcast = False
+            elif "广播" in nxt or "broadcast" in nxt.casefold():
+                is_broadcast = True
+        if line in ("IP属性", "IP Type", "IP Attribute") and i + 1 < len(lines):
+            nxt = lines[i + 1]
+            if "住宅" in nxt or "residential" in nxt.casefold():
+                is_residential = True
+            elif "机房" in nxt or "hosting" in nxt.casefold() or "datacenter" in nxt.casefold():
+                is_residential = False
+        if ("IPPure系数" in line or "IPPure Score" in line or "IPPure 系数" in line) and fraud_score is None:
+            window = " ".join(lines[i:i + 3])
+            m_f = re.search(r"\b(\d{1,3})\s*%", window)
+            if m_f and 0 <= int(m_f.group(1)) <= 100:
+                fraud_score = int(m_f.group(1))
+        if line in ("IPInfo.io", "IP2Location") and i + 1 < len(lines) and not location:
+            cand = lines[i + 1]
+            if cand and not cand.startswith(("IP", "AS", "MaxMind", "DB-IP", "Bilibili")):
+                location = cand[:160]
+    if fraud_score is None and is_residential is None and is_broadcast is None:
+        return None
+    cc = location_region(location) if location else ""
+    return result(
+        "ok", "已通过 IPPure 自动检测。",
+        url=IPPURE_HOME,
+        reviewed_at=now(),
+        fraud_score=fraud_score,
+        is_residential=is_residential,
+        is_broadcast=is_broadcast,
+        human_pct=human_pct,
+        bot_pct=bot_pct,
+        asn=asn,
+        as_organization=as_org,
+        country_code=cc,
+        location=location,
+        timezone="",
+        cf_score=None,
+        note="",
+    )
+
+
+async def fetch_ippure_lookup(ip):
+    from playwright.async_api import Error as PlaywrightError, async_playwright
+
+    try:
+        async with async_playwright() as driver:
+            browser = await launch_playwright_browser(driver)
+            try:
+                page = await browser.new_page()
+                try:
+                    await page.goto(IPPURE_HOME, wait_until="domcontentloaded", timeout=15000)
+                    inp = page.locator('input[placeholder*="IP"]').first
+                    await inp.wait_for(state="visible", timeout=10000)
+                    await inp.fill(ip)
+                    await inp.press("Enter")
+                    deadline = time.monotonic() + 14
+                    parsed = None
+                    while time.monotonic() < deadline:
+                        txt = await page.locator("body").inner_text()
+                        parsed = parse_ippure_page_text(txt, ip)
+                        if parsed and parsed.get("fraud_score") is not None and (
+                            parsed.get("human_pct") is not None or time.monotonic() > deadline - 4
+                        ):
+                            return parsed
+                        await asyncio.sleep(0.5)
+                    return parsed
+                finally:
+                    await page.close()
+            finally:
+                await browser.close()
+    except (PlaywrightError, OSError, asyncio.TimeoutError):
+        return None
+
+
+async def _skipped_ping0():
+    return result("error", "已手动跳过 Ping0 检测。")
+
+
+async def audit_sources(ip, ping_browser=None, skip_ping0=False):
     key = os.environ.get("PING0_API_KEY", "").strip()
     async with httpx.AsyncClient(timeout=httpx.Timeout(20.0, connect=10.0), follow_redirects=True, max_redirects=5) as client:
-        if key and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", key):
+        if skip_ping0:
+            ping = _skipped_ping0()
+        elif key and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", key):
             ping = fetch_json(client, f"https://ping0.cc/apiloc/apikey({key})/ip({ip})",
                               lambda data, _: ping0_api_data(data, ip))
         else:
@@ -1287,14 +1434,18 @@ async def audit_sources(ip, ping_browser=None):
             fetch_site(client, ROUNDS[1][2] + ip, ip, parse_scamalytics),
             ping,
             fetch_json(client, ROUNDS[3][2] + ip, lambda data, url: rdap_data(data, ip, url)),
+            fetch_ippure_lookup(ip),
             return_exceptions=True,
         )
     sources = {}
-    for (name, _, base), response in zip(ROUNDS, responses):
+    for (name, _, base), response in zip(ROUNDS, responses[:4]):
         if isinstance(response, BaseException):
             print(f"{name}: {type(response).__name__}", file=sys.stderr)
             response = result("error", "无法处理来源响应，可打开原站核对。")
         sources[name] = {**response, "url": base + ip}
+    ipp_resp = responses[4]
+    if isinstance(ipp_resp, dict) and ipp_resp.get("status") == "ok":
+        sources["ippure"] = ipp_resp
     return sources
 
 
@@ -1321,14 +1472,20 @@ def normalize_ippure(raw):
     cf_score = cf if type(cf) is int and 0 <= cf <= 100 else None
     is_res = raw.get("is_residential") if type(raw.get("is_residential")) is bool else None
     is_broad = raw.get("is_broadcast") if type(raw.get("is_broadcast")) is bool else None
+    raw_human = raw.get("human_pct")
+    human_pct = round(float(raw_human), 2) if isinstance(raw_human, (int, float)) and not isinstance(raw_human, bool) and 0 <= raw_human <= 100 else None
+    raw_bot = raw.get("bot_pct")
+    bot_pct = round(float(raw_bot), 2) if isinstance(raw_bot, (int, float)) and not isinstance(raw_bot, bool) and 0 <= raw_bot <= 100 else None
     return result(
         status,
-        str(raw.get("message") or ("已通过 IPPure 官方接口检测本机当前出口。" if status == "ok" else "已在 IPPure 原站核对后补录。"))[:200],
+        str(raw.get("message") or ("已通过 IPPure 自动检测。" if status == "ok" else "已在 IPPure 原站核对后补录。"))[:200],
         url=IPPURE_HOME,
         reviewed_at=str(raw.get("reviewed_at") or "").strip()[:64],
         fraud_score=fraud_score,
         is_residential=is_res,
         is_broadcast=is_broad,
+        human_pct=human_pct,
+        bot_pct=bot_pct,
         asn=normalize_asn_text(raw.get("asn")),
         as_organization=str(raw.get("as_organization") or "").strip()[:160],
         country_code=region_code(raw.get("country_code")),
@@ -1347,6 +1504,8 @@ def ippure_summary_text(source):
         parts.append("住宅 IP" if source["is_residential"] else "机房 IP")
     if type(source.get("is_broadcast")) is bool:
         parts.append("广播 IP" if source["is_broadcast"] else "原生 IP")
+    if source.get("human_pct") is not None and source.get("bot_pct") is not None:
+        parts.append(f"人机比 human {source['human_pct']}% / bot {source['bot_pct']}%")
     if type(source.get("cf_score")) is int:
         parts.append(f"Cloudflare 风险 {source['cf_score']}%")
     org = " ".join(filter(None, (source.get("asn"), source.get("as_organization"))))
@@ -2131,12 +2290,18 @@ def node_analysis(node):
         lines.append("待补来源 · " + "、".join(node["evaluation"]["missing"]))
     reasons = [f"{SOURCE_NAMES[key]} · {part['summary']}" for key, part in grade["breakdown"].items()]
     if grade["measured_max"] and grade["scoring_max"] < 100:
-        reasons.append(f"按已返回来源 {grade['subtotal']}/{grade['scoring_max']} 折算为 100 分制。")
+        reasons.append(f"按已返回来源 {grade['subtotal']}/{grade['scoring_max']} 折算为 100 分制（原始折算分 {grade.get('raw_score')}/100）。")
     if grade.get("cap_reasons"):
         reasons.extend(grade["cap_reasons"])
     if grade["is_vetoed"]:
         reasons.extend(grade["veto_reasons"])
-        reasons.append("命中红线，综合分封顶 45 分。")
+        if grade.get("raw_score") is not None and grade["total_score"] is not None and grade["raw_score"] > grade["total_score"]:
+            reasons.append(f"四项原始分 {grade['raw_score']}/100，命中红线强制封顶至 {grade['total_score']}/100。")
+        else:
+            reasons.append("命中红线，综合分封顶 45 分。")
+    elif grade.get("raw_score") is not None and grade["total_score"] is not None and grade["raw_score"] > grade["total_score"]:
+        cap_tag = grade.get("cap_label") or "规则封顶"
+        reasons.append(f"原始分 {grade['raw_score']}/100 → {cap_tag}至 {grade['total_score']}/100。")
     return {**grade, "summary": grade["status_label"], "score": grade["total_score"],
             "tier_label": GRADE_TIERS[grade["tier"]], "reasons": reasons, "lines": lines}
 
@@ -2145,6 +2310,10 @@ def grade_label(analysis):
     if analysis["score"] is None:
         return "封顶 45 分" if analysis["is_vetoed"] else "待评分"
     prefix = "暂评 " if analysis["provisional"] else "验收分 "
+    raw = analysis.get("raw_score")
+    if raw is not None and raw > analysis["score"]:
+        cap_tag = analysis.get("cap_label") or "封顶"
+        return f"{prefix}{analysis['score']}/100（原始 {raw} → {cap_tag}）"
     return f"{prefix}{analysis['score']}/100"
 
 
@@ -2601,12 +2770,18 @@ def persist_checked_node(ledger_id, ip, node, sources):
             latest = sources["scamalytics"].get("message") or STATUS[sources["scamalytics"]["status"]]
             sources["scamalytics"] = {**previous_scam, "latest_check": f"{node['checked_at']} · {latest}"}
         old_rdap, new_rdap = previous_sources.get("rdap", {}), sources["rdap"]
-        if (old_rdap.get("allocation_history_date") and new_rdap["status"] == "ok"
+        if new_rdap["status"] != "ok" and old_rdap.get("status") == "manual":
+            latest = new_rdap.get("message") or STATUS[new_rdap["status"]]
+            sources["rdap"] = {**old_rdap, "latest_check": f"{node['checked_at']} · {latest}"}
+        elif (old_rdap.get("allocation_history_date") and new_rdap["status"] == "ok"
                 and all(old_rdap.get(key) == new_rdap.get(key) for key in ("registry", "country", "start", "end"))):
             for key in ("allocation_history_date", "allocation_history_source"):
                 new_rdap[key] = old_rdap.get(key)
+        fresh_ippure = normalize_ippure(sources.get("ippure"))
         previous_ippure = normalize_ippure(previous_sources.get("ippure"))
-        if previous_ippure:
+        if fresh_ippure:
+            sources["ippure"] = fresh_ippure
+        elif previous_ippure:
             sources["ippure"] = previous_ippure
         node["evaluation"] = evaluate(node)
         data["nodes"][ip] = node
@@ -2614,15 +2789,16 @@ def persist_checked_node(ledger_id, ip, node, sources):
     return node
 
 
-async def check_node(item, ping_browser=None, ledger_id=None):
+async def check_node(item, ping_browser=None, ledger_id=None, skip_ping0=None):
     ip = canonical_ip(item.ip)
     region = region_code(item.target_region)
     if item.target_region.strip() and not region:
         raise HTTPException(422, "请填写两个英文字母的地区代码，例如 SG。")
     ledger_id = await run_in_threadpool(resolve_ledger_id, ledger_id)
+    should_skip_ping0 = item.skip_ping0 if skip_ping0 is None else bool(skip_ping0)
     async with AUDIT_SLOTS:
-        sources = await audit_sources(ip, ping_browser)
-        node = {key: value.strip() for key, value in item.model_dump().items()}
+        sources = await audit_sources(ip, ping_browser, skip_ping0=should_skip_ping0)
+        node = {key: value.strip() for key, value in item.model_dump(exclude={"skip_ping0"}).items()}
         node.update(ip=ip, network=network_of(ip), target_region=region, checked_at=now(), sources=sources)
         return await run_in_threadpool(persist_checked_node, ledger_id, ip, node, sources)
 
@@ -2669,7 +2845,7 @@ def fresh_batch_item(ledger_id, ip, view):
     return None
 
 
-async def run_batch(items, view, ledger_id):
+async def run_batch(items, view, ledger_id, skip_ping0=False):
     try:
         async with Ping0Browser() as browser:
             for item in items:
@@ -2677,7 +2853,7 @@ async def run_batch(items, view, ledger_id):
                 try:
                     latest = await run_in_threadpool(fresh_batch_item, ledger_id, item.ip, view)
                     if latest is not None:
-                        node = await check_node(latest, browser, ledger_id)
+                        node = await check_node(latest, None if skip_ping0 else browser, ledger_id, skip_ping0=skip_ping0)
                         BATCH["saved"] += 1
                         if node["evaluation"]["grading"]["provisional"]:
                             BATCH["incomplete"] += 1
@@ -2707,7 +2883,7 @@ async def batch_status():
 
 
 @app.post("/api/audit/batch", status_code=202)
-async def start_batch(view: WindowView = "working"):
+async def start_batch(view: WindowView = "working", skip_ping0: bool = False):
     global BATCH_TASK
     ledger_id = await run_in_threadpool(resolve_ledger_id)
     if BATCH["status"] == "running":
@@ -2721,7 +2897,7 @@ async def start_batch(view: WindowView = "working"):
         raise HTTPException(422, "当前列表里还没有可检测的 IP。")
     BATCH.update(status="running", view=view, ledger_id=ledger_id, total=len(items), finished=0, saved=0, failed=0, skipped=0, incomplete=0,
                  current_ip="")
-    BATCH_TASK = asyncio.create_task(run_batch(items, view, ledger_id))
+    BATCH_TASK = asyncio.create_task(run_batch(items, view, ledger_id, skip_ping0=skip_ping0))
     return BATCH
 
 
@@ -2794,6 +2970,60 @@ def supplement_scamalytics(ip: str, item: ManualScamalytics):
     return node
 
 
+@app.patch("/api/nodes/{ip}/rdap")
+def supplement_rdap(ip: str, item: ManualRDAP):
+    ip = canonical_ip(ip)
+    raw_text = item.raw_json.strip()
+    if raw_text:
+        try:
+            payload = json.loads(raw_text)
+        except ValueError as error:
+            raise HTTPException(422, "粘贴的不是有效的 RDAP JSON，请在原站全选复制完整 JSON。") from error
+        if not isinstance(payload, dict):
+            raise HTTPException(422, "RDAP JSON 根节点应为对象。")
+        parsed = rdap_data(payload, ip)
+        if parsed["status"] != "ok":
+            raise HTTPException(422, parsed.get("message") or "无法从该 JSON 解析出匹配当前 IP 的 RDAP 信息。")
+        record = {
+            **parsed,
+            "status": "manual",
+            "message": "已粘贴 RDAP 原站数据补录。",
+            "reviewed_at": now(),
+            "url": ROUNDS[3][2] + ip,
+        }
+    else:
+        country = region_code(item.country)
+        registry = item.registry.strip().upper()
+        name = item.name.strip()
+        holder = item.holder.strip()
+        holder_addr = item.holder_address.strip()
+        abuse_email = item.abuse_email.strip()
+        desc = item.network_description.strip()
+        if not any((country, registry, name, holder)):
+            raise HTTPException(422, "请粘贴 RDAP 原始 JSON，或至少填写登记地区、注册局、网段名称、持有人中的一项。")
+        addr_regs = sorted(address_regions(holder_addr)) if holder_addr else []
+        record = result(
+            "manual", "已在 RDAP 原站核对后补录。",
+            reviewed_at=now(), url=ROUNDS[3][2] + ip,
+            country=country, registry=registry, name=name, holder=holder,
+            holder_address=holder_addr, contact_address="",
+            abuse_email=abuse_email, network_description=desc,
+            address_regions=addr_regs, phone_codes=[], abuse_verified=bool(abuse_email),
+        )
+    with DB_LOCK:
+        data = load_db()
+        if ip not in data["nodes"]:
+            raise HTTPException(404, "台账里找不到这条记录。")
+        node = normalize_node(data["nodes"][ip])
+        if node["sources"]["rdap"]["status"] == "ok":
+            raise HTTPException(409, "这条记录已有 RDAP 自动查询结果。")
+        node["sources"]["rdap"] = record
+        node["evaluation"] = evaluate(node)
+        data["nodes"][ip] = node
+        save_db(data)
+    return node
+
+
 @app.patch("/api/nodes/{ip}/ippure")
 def supplement_ippure(ip: str, item: ManualIPPure):
     ip = canonical_ip(ip)
@@ -2812,6 +3042,8 @@ def supplement_ippure(ip: str, item: ManualIPPure):
             fraud_score=item.fraud_score,
             is_residential=item.is_residential,
             is_broadcast=item.is_broadcast,
+            human_pct=item.human_pct,
+            bot_pct=item.bot_pct,
             asn=normalize_asn_text(item.asn),
             as_organization=item.as_organization.strip(),
             country_code=region_code(item.country_code),
@@ -4115,6 +4347,7 @@ PAGE = """<!doctype html>
               <option value="SG">新加坡 · SG</option><option value="TW">台湾 · TW</option>
               <option value="HK">香港 · HK</option><option value="US">美国 · US</option>
               <option value="JP">日本 · JP</option><option value="KR">韩国 · KR</option>
+              <option value="TH">泰国 · TH</option><option value="VN">越南 · VN</option>
               <option value="GB">英国 · GB</option><option value="DE">德国 · DE</option>
               <option value="CA">加拿大 · CA</option><option value="AU">澳大利亚 · AU</option>
               <option value="CN">中国大陆 · CN</option><option value="other">其他地区</option>
@@ -4125,6 +4358,7 @@ PAGE = """<!doctype html>
             <label>协议 / 链路备注<input name="protocol_note" placeholder="例如 SOCKS5 + UDP" maxlength="300"></label>
             <label>服务商 / 批次备注<input name="batch_note" placeholder="例如 11 月第 1 批" maxlength="300"></label>
           </div>
+          <label class="skip-toggle"><input type="checkbox" id="skip-ping0"> 跳过 Ping0（服务器异常时免等待）</label>
           <div class="form-actions">
             <button class="button primary" id="run" type="submit"><span class="spinner" hidden></span><span id="run-label">开始检测</span></button>
             <button class="button text" id="reset" type="reset">清空</button>
@@ -4139,6 +4373,7 @@ PAGE = """<!doctype html>
           <div><h2 id="result-title">IP权威四项检测结果</h2><p id="result-caption">完成检测后查看各来源结果。</p></div>
           <div id="result-verdict"></div>
         </header>
+        <p id="result-score-note" class="score-cap-note" hidden></p>
         <div id="rounds"></div>
         <ul id="result-notes" class="result-notes" hidden></ul>
         <div id="result-actions" class="result-actions" hidden>
@@ -4253,6 +4488,25 @@ PAGE = """<!doctype html>
   </form>
 </dialog>
 
+<dialog id="rdap-dialog" aria-labelledby="rdap-title">
+  <div class="dialog-head"><div><h2 id="rdap-title">补录 RDAP 结果</h2><p id="rdap-caption"></p></div><form method="dialog"><button class="button text" aria-label="关闭 RDAP 补录">关闭</button></form></div>
+  <div class="ippure-shortcuts">
+    <a class="button secondary" id="rdap-open-link" href="https://rdap.org/" target="_blank" rel="noopener noreferrer">打开 RDAP 原站</a>
+  </div>
+  <form id="rdap-form">
+    <div class="fields">
+      <label class="full">粘贴 RDAP 原始 JSON（推荐，自动解析全部字段）<textarea name="raw_json" rows="6" placeholder="点击上方「打开 RDAP 原站」，全选复制页面里的完整 JSON 粘贴到这里…"></textarea></label>
+      <label>或手填登记地区<input name="country" maxlength="2" pattern="[A-Za-z]{2}" placeholder="例如 TH" autocapitalize="characters"></label>
+      <label>注册局<select name="registry"><option value="">自动/未提供</option><option value="APNIC">APNIC（亚太）</option><option value="ARIN">ARIN（北美）</option><option value="RIPE">RIPE（欧洲）</option><option value="LACNIC">LACNIC（拉美）</option><option value="AFRINIC">AFRINIC（非洲）</option></select></label>
+      <label>网段名称<input name="name" maxlength="120" placeholder="例如 WORLDINTH"></label>
+      <label>注册持有人<input name="holder" maxlength="200" placeholder="例如 World Internetwork Corp."></label>
+      <label class="full">Abuse 邮箱<input name="abuse_email" maxlength="160" placeholder="例如 admin@win.co.th"></label>
+    </div>
+    <div class="dialog-actions"><button class="button primary" type="submit">保存复核结果</button></div>
+    <p class="feedback" id="rdap-status" aria-live="polite" hidden></p>
+  </form>
+</dialog>
+
 <dialog id="analysis-dialog" aria-labelledby="analysis-title">
   <div class="dialog-head"><div><h2 id="analysis-title">实测分析</h2><p id="analysis-date"></p></div><form method="dialog"><button class="button text" aria-label="关闭实测分析">关闭</button></form></div>
   <p class="analysis-rating" id="analysis-rating"></p>
@@ -4268,6 +4522,7 @@ PAGE = """<!doctype html>
     <a class="button secondary" id="analysis-source-link" target="_blank" rel="noopener noreferrer" hidden>打开原站</a>
     <button type="button" class="button secondary" id="analysis-ping" hidden>补录 Ping0</button>
     <button type="button" class="button secondary" id="analysis-scam" hidden>补录 Scamalytics</button>
+    <button type="button" class="button secondary" id="analysis-rdap" hidden>补录 RDAP</button>
     <button type="button" class="button secondary" id="analysis-ippure">补录 IPPure</button>
     <button type="button" class="button secondary" id="analysis-rounds">查看四项结果</button>
   </div>
@@ -4358,6 +4613,7 @@ PAGE = """<!doctype html>
 
 <dialog id="source-dialog" aria-labelledby="source-dialog-title">
   <div class="dialog-head"><div><h2 id="source-dialog-title">四项检测结果</h2><p id="source-dialog-date"></p></div><form method="dialog"><button class="button text" aria-label="关闭四项结果">关闭</button></form></div>
+  <p id="source-dialog-score-note" class="score-cap-note" hidden></p>
   <div id="source-dialog-rounds"></div>
   <ul id="source-dialog-notes" class="result-notes" hidden></ul>
 </dialog>
@@ -4766,6 +5022,9 @@ select {
 .secondary:hover:enabled, .text:hover:enabled { background: #edf0fc; }
 .text { background: transparent; color: #46536e; }
 .form-actions, .dialog-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; margin-top: 17px; }
+.skip-toggle { display: inline-flex; align-items: center; gap: 6px; margin-top: 11px; font-size: .8125rem; color: var(--muted); cursor: pointer; user-select: none; }
+.skip-toggle input { width: auto; height: auto; margin: 0; accent-color: var(--accent); }
+#rdap-form textarea { width: 100%; min-height: 110px; font: 400 .78rem/1.4 ui-monospace, Menlo, monospace; padding: 8px 10px; border: 1px solid #d5ddf0; border-radius: 8px; resize: vertical; }
 .privacy { margin-top: 12px; color: var(--muted); font-size: .8125rem; }
 .privacy span { color: #654bd1; }
 .feedback { margin-top: 11px; background: #eef1fc; color: #39476d; font-size: .875rem; padding: 8px 11px; border-radius: 7px; overflow-wrap: anywhere; }
@@ -4805,6 +5064,9 @@ button.badge:active { filter: brightness(.9); }
 .totp-timer { font: 650 .78rem/1 ui-monospace, Menlo, monospace; padding: 3px 7px; border-radius: 99px; background: #e3e8fb; color: #3d3596; }
 .totp-timer.urgent { background: #fde6ed; color: #9a2941; }
 .result-notes { margin: 0 0 8px; padding: 8px 12px 8px 27px; background: #f5f6fc; border-radius: 8px; color: #46536e; font-size: .8125rem; }
+.score-cap-note { margin: 0 0 10px; padding: 8px 11px; border-radius: 8px; background: #fff4e5; border: 1px solid #f4d7ad; color: #7a4610; font-size: .8125rem; line-height: 1.5; overflow-wrap: anywhere; }
+.score-cap-note.vetoed { background: #fdecef; border-color: #f4c3ce; color: #8c273c; }
+.score-cap-note.scaled { background: #eef1fc; border-color: #d6def7; color: #39476d; }
 .result-actions { border-top: 1px solid var(--line); padding-top: 11px; margin-top: 4px; }
 .lower { margin-top: 17px; scroll-margin-top: 16px; }
 .lower .panel-head { padding: 17px 20px 14px; align-items: center; }
@@ -5053,8 +5315,17 @@ let reportIp = null;
 let reportRequest = 0;
 let pingIp = null;
 let scamIp = null;
+let rdapIp = null;
 let ippureIp = null;
 let lastIppureExit = null;
+const skipPing0Box = byId('skip-ping0');
+if (skipPing0Box) {
+  try { skipPing0Box.checked = localStorage.getItem('ipgo_skip_ping0') === '1'; } catch {}
+  skipPing0Box.addEventListener('change', () => {
+    try { localStorage.setItem('ipgo_skip_ping0', skipPing0Box.checked ? '1' : '0'); } catch {}
+  });
+}
+const isSkipPing0 = () => Boolean(skipPing0Box?.checked);
 
 function element(tag, value, className) {
   const node = document.createElement(tag);
@@ -5125,11 +5396,58 @@ function summary(key, source) {
     || [source.start, source.end].filter(Boolean).join(' – ');
 }
 
-function nodeGradeText(node) {
+function nodeGradeText(node, detailed = false) {
   const g = node?.evaluation?.grading;
   if (!g) return '';
   if (g.total_score == null) return g.is_vetoed ? '封顶 45 分' : '待评分';
-  return (g.provisional ? '暂评 ' : '') + g.total_score + ' 分';
+  const base = (g.provisional ? '暂评 ' : '') + g.total_score + ' 分';
+  if (g.raw_score != null && g.raw_score > g.total_score) {
+    if (detailed) {
+      const capTag = g.cap_label || '封顶';
+      return `原始 ${g.raw_score} → ${capTag} ${g.total_score} 分`;
+    }
+    return `${base}（原始 ${g.raw_score}）`;
+  }
+  return base;
+}
+
+function scoreCapNoteInfo(g) {
+  if (!g || g.total_score == null) return null;
+  const parts = sources.map(([key]) => g.breakdown?.[key]?.score).filter(value => value != null);
+  const sumExpr = parts.length ? parts.join(' + ') + ' = ' + g.subtotal : String(g.subtotal ?? '');
+  const isScaled = g.measured_max && g.scoring_max < 100;
+  const isCapped = g.raw_score != null && g.raw_score > g.total_score;
+  if (isCapped) {
+    const capTag = g.cap_label || '封顶';
+    const reason = (g.is_vetoed ? g.veto_reasons?.[0] : g.cap_reasons?.[0]) || '';
+    const rawDesc = isScaled
+      ? `已返回来源实得 ${sumExpr}/${g.scoring_max}（折算原始分 ${g.raw_score} 分）`
+      : `四项实得 ${sumExpr} 分`;
+    return {
+      tone: g.is_vetoed ? 'vetoed' : '',
+      text: `计分说明：${rawDesc}，因${capTag}压至 ${g.total_score} 分${reason ? '（' + reason + '）' : '。'}`,
+    };
+  }
+  if (isScaled) {
+    return {
+      tone: 'scaled',
+      text: `计分说明：已返回来源实得 ${sumExpr}/${g.scoring_max}，按 100 分制折算为 ${g.total_score} 分。`,
+    };
+  }
+  return null;
+}
+
+function applyScoreNote(el, g) {
+  const info = scoreCapNoteInfo(g);
+  if (!info) {
+    el.hidden = true;
+    el.textContent = '';
+    el.className = 'score-cap-note';
+    return;
+  }
+  el.textContent = info.text;
+  el.className = 'score-cap-note' + (info.tone ? ' ' + info.tone : '');
+  el.hidden = false;
 }
 
 function ippureRiskTone(score) {
@@ -5152,6 +5470,9 @@ function ippureSummary(source) {
   if (Number.isInteger(source.fraud_score)) parts.push('风险系数 ' + source.fraud_score + '%');
   if (typeof source.is_residential === 'boolean') parts.push(source.is_residential ? '住宅 IP' : '机房 IP');
   if (typeof source.is_broadcast === 'boolean') parts.push(source.is_broadcast ? '广播 IP' : '原生 IP');
+  if (typeof source.human_pct === 'number' && typeof source.bot_pct === 'number') {
+    parts.push(`human ${source.human_pct}% / bot ${source.bot_pct}%`);
+  }
   if (Number.isInteger(source.cf_score)) parts.push('Cloudflare 风险 ' + source.cf_score + '%');
   const org = [source.asn, source.as_organization].filter(Boolean).join(' ');
   if (org) parts.push(org);
@@ -5179,7 +5500,7 @@ async function copyPlainText(text, statusId, label) {
   }
 }
 
-function sourceCards(node, onManual = showManual, onManualIppure = showManualIppure, onManualScam = showManualScam) {
+function sourceCards(node, onManual = showManual, onManualIppure = showManualIppure, onManualScam = showManualScam, onManualRdap = showManualRdap) {
   const cards = sources.map(([key, label, description, url], index) => {
     const data = node?.sources[key];
     const part = node?.evaluation?.grading?.breakdown?.[key];
@@ -5214,6 +5535,12 @@ function sourceCards(node, onManual = showManual, onManualIppure = showManualIpp
         const manual = element('button', data.status === 'manual' ? '修改补录' : '补录欺诈分', 'inline');
         manual.type = 'button';
         manual.addEventListener('click', () => onManualScam(node));
+        links.append(manual);
+      }
+      if (key === 'rdap' && data.status !== 'ok') {
+        const manual = element('button', data.status === 'manual' ? '修改补录' : '补录 RDAP', 'inline');
+        manual.type = 'button';
+        manual.addEventListener('click', () => onManualRdap(node));
         links.append(manual);
       }
       body.append(links);
@@ -5272,10 +5599,11 @@ function renderRounds(node) {
   const verdict = byId('result-verdict');
   verdict.replaceChildren();
   if (node) {
-    const scoreLabel = nodeGradeText(node);
+    const scoreLabel = nodeGradeText(node, true);
     if (scoreLabel) verdict.append(badge(scoreLabel, node.evaluation.verdict));
     verdict.append(badge(node.evaluation.label, node.evaluation.verdict));
   }
+  applyScoreNote(byId('result-score-note'), node?.evaluation?.grading);
   const notes = byId('result-notes');
   const messages = node ? [...node.evaluation.issues, ...node.evaluation.notes] : [];
   notes.replaceChildren(...messages.map(message => element('li', message)));
@@ -5341,7 +5669,12 @@ function renderNodes() {
 
 function gradeText(analysis) {
   if (analysis.score == null) return analysis.is_vetoed ? '封顶 45 分' : '待评分';
-  return (analysis.provisional ? '暂评 ' : '') + analysis.score + ' 分';
+  const base = (analysis.provisional ? '暂评 ' : '') + analysis.score + ' 分';
+  if (analysis.raw_score != null && analysis.raw_score > analysis.score) {
+    const capTag = analysis.cap_label || '封顶';
+    return `${base}（原始 ${analysis.raw_score} → ${capTag}）`;
+  }
+  return base;
 }
 
 function auditPayload(entry, node) {
@@ -5349,6 +5682,7 @@ function auditPayload(entry, node) {
     ip: entry.ip, device_name: entry.device_name || '', target_region: entry.target_region,
     accounts: node?.accounts || (entry.google === '被弃用' ? '' : entry.google),
     protocol_note: node?.protocol_note || '', batch_note: node?.batch_note || '',
+    skip_ping0: isSkipPing0(),
   };
 }
 
@@ -5402,6 +5736,7 @@ function showAnalysis(entry, node) {
   };
   const canSupplement = node.sources.ping0.status !== 'ok';
   const canSupplementScam = node.sources.scamalytics.status !== 'ok';
+  const canSupplementRdap = node.sources.rdap.status !== 'ok';
   byId('analysis-actions').hidden = false;
   byId('analysis-ping').hidden = !canSupplement;
   byId('analysis-ping').onclick = () => {
@@ -5412,6 +5747,11 @@ function showAnalysis(entry, node) {
   byId('analysis-scam').onclick = () => {
     dialog.close();
     showManualScam(node);
+  };
+  byId('analysis-rdap').hidden = !canSupplementRdap;
+  byId('analysis-rdap').onclick = () => {
+    dialog.close();
+    showManualRdap(node);
   };
   const ippBtn = byId('analysis-ippure');
   const hasIpp = node.sources?.ippure && ['ok', 'manual'].includes(node.sources.ippure.status);
@@ -6846,6 +7186,7 @@ function selectNode(node) {
     const dialog = byId('source-dialog');
     byId('source-dialog-title').textContent = node.ip + ' · 四项检测结果';
     byId('source-dialog-date').textContent = '检测时间 ' + formatDate(node.checked_at);
+    applyScoreNote(byId('source-dialog-score-note'), node?.evaluation?.grading);
     byId('source-dialog-rounds').replaceChildren(...sourceCards(
       node,
       record => {
@@ -6859,6 +7200,10 @@ function selectNode(node) {
       record => {
         dialog.close();
         showManualScam(record);
+      },
+      record => {
+        dialog.close();
+        showManualRdap(record);
       }
     ));
     const notes = byId('source-dialog-notes');
@@ -6953,7 +7298,7 @@ byId('batch-run').addEventListener('click', async () => {
   byId('batch-run').disabled = true;
   clearTimeout(batchTimer);
   try {
-    batch = await request('/api/audit/batch?view=' + viewMode, {method: 'POST'});
+    batch = await request('/api/audit/batch?view=' + viewMode + '&skip_ping0=' + (isSkipPing0() ? 'true' : 'false'), {method: 'POST'});
     note('windows-status', '');
     renderWindows();
     renderBatch();
@@ -7002,6 +7347,7 @@ form.addEventListener('submit', event => {
   const payload = Object.fromEntries(new FormData(form));
   payload.target_region = byId('region-choice').value === 'other'
     ? byId('region-code').value.trim().toUpperCase() : byId('region-choice').value;
+  payload.skip_ping0 = isSkipPing0();
   runAudit(payload, 'audit-status');
 });
 
@@ -7218,6 +7564,52 @@ byId('scam-form').addEventListener('submit', async event => {
     note(archiveView ? 'windows-status' : 'audit-status', record.ip + ' · Scamalytics 复核已保存');
   } catch (error) {
     const feedback = byId('scam-dialog').open ? 'scam-status' : (archiveView ? 'windows-status' : 'audit-status');
+    note(feedback, error.message, true);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+function showManualRdap(node) {
+  rdapIp = node.ip;
+  byId('rdap-caption').textContent = '粘贴在 RDAP 原站看到的 ' + node.ip + ' JSON 内容，或手填关键字段。';
+  byId('rdap-open-link').href = 'https://rdap.org/ip/' + node.ip;
+  const source = node.sources.rdap || {};
+  const rdapForm = byId('rdap-form');
+  rdapForm.elements.raw_json.value = '';
+  rdapForm.elements.country.value = source.country || '';
+  rdapForm.elements.registry.value = source.registry || '';
+  rdapForm.elements.name.value = source.name || '';
+  rdapForm.elements.holder.value = source.holder || '';
+  rdapForm.elements.abuse_email.value = source.abuse_email || '';
+  note('rdap-status', '');
+  byId('rdap-dialog').showModal();
+}
+
+byId('rdap-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = event.submitter;
+  button.disabled = true;
+  const raw = Object.fromEntries(new FormData(event.currentTarget));
+  const payload = {
+    raw_json: (raw.raw_json || '').trim(),
+    country: (raw.country || '').trim().toUpperCase(),
+    registry: (raw.registry || '').trim().toUpperCase(),
+    name: (raw.name || '').trim(),
+    holder: (raw.holder || '').trim(),
+    abuse_email: (raw.abuse_email || '').trim(),
+  };
+  try {
+    const record = await request('/api/nodes/' + encodeURIComponent(rdapIp) + '/rdap', {
+      method: 'PATCH', body: JSON.stringify(payload)
+    });
+    byId('rdap-dialog').close();
+    selected = record.ip;
+    renderRounds(record);
+    await refresh();
+    note(archiveView ? 'windows-status' : 'audit-status', record.ip + ' · RDAP 复核已保存');
+  } catch (error) {
+    const feedback = byId('rdap-dialog').open ? 'rdap-status' : (archiveView ? 'windows-status' : 'audit-status');
     note(feedback, error.message, true);
   } finally {
     button.disabled = false;
