@@ -7,7 +7,7 @@ project_dir="$PWD"
 python="$project_dir/.venv/bin/python"
 browser_cache="$project_dir/.venv/ipgo-browsers"
 app_name="ipgo"
-app_version="1.2.31"
+app_version="1.2.32"
 image_name="$app_name-$app_version-arm64.dmg"
 temporary="$(mktemp -d "${TMPDIR:-/tmp}/ipgo-build.XXXXXX")"
 trap 'rm -rf "$temporary"' EXIT

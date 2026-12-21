@@ -43,11 +43,12 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from ipgo_scoring import BLACKLISTS, PRIVACY_FLAGS, SOURCE_NAMES, address_regions, detect_pitfalls, registry_for, score_ip
+from ipgo_scoring import (BLACKLISTS, COUNTRY_LABELS, PRIVACY_FLAGS, SOURCE_NAMES, address_regions,
+                          country_code_from_label, detect_pitfalls, registry_for, score_ip)
 
 
 DATA_FILE = Path(os.environ.get("IP_AUDITOR_DATA_FILE", Path(__file__).with_name("matrix_nodes.json")))
-APP_VERSION = os.environ.get("IP_AUDITOR_VERSION", "").strip() or "1.2.31"
+APP_VERSION = os.environ.get("IP_AUDITOR_VERSION", "").strip() or "1.2.32"
 MAC_CHROME = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 HOST = "127.0.0.1"
 IPPURE_HOME = "https://ippure.com/"
@@ -314,7 +315,7 @@ def location_region(value):
     }
     return next((code for code, name in REGIONS.items()
                  if name in text or any(alias in text.casefold() for alias in aliases.get(code, ()))),
-                window_region(text))
+                country_code_from_label(text) or window_region(text))
 
 
 def network_role(value):
@@ -800,6 +801,69 @@ def parse_scamalytics(soup, ip):
                   blacklisted=[name for name, hit in checked.items() if hit] if checked else None)
 
 
+PING0_DATE_RE = re.compile(r"(20\d{2}-\d{2}-\d{2})")
+PING0_FLAG_RE = re.compile(r"/flags/([a-z]{2})\.png", re.I)
+
+
+def ping0_date(value):
+    match = PING0_DATE_RE.search(str(value or ""))
+    return match[1] if match else ""
+
+
+def ping0_country(tag):
+    name = tag.get_text(" ", strip=True) if tag else ""
+    region = ""
+    image = tag.select_one("img[src*='/flags/']") if tag else None
+    if image:
+        match = PING0_FLAG_RE.search(image.get("src") or "")
+        if match:
+            region = match.group(1).upper()
+    return name, region or country_code_from_label(name) or location_region(name)
+
+
+def ping0_history_root(soup, desktop_selector, fallback_selector):
+    return soup.select_one(desktop_selector) or soup.select_one(fallback_selector)
+
+
+def ping0_location_history(soup):
+    root = ping0_history_root(soup, ".asninfo.geohistory", ".geohistory")
+    events = []
+    if not root:
+        return events
+    for row in root.select(":scope > .line"):
+        location, region = ping0_country(row.select_one(".country"))
+        stamps = [ping0_date(cell.get_text(" ", strip=True)) for cell in row.find_all("div", recursive=False)]
+        seen_at = next((stamp for stamp in reversed(stamps) if stamp), "")
+        if location or region:
+            events.append({"location": location, "region": region, "seen_at": seen_at})
+    return events
+
+
+def ping0_asn_history(soup):
+    root = ping0_history_root(soup, ".asninfo.prefixes:not(.geohistory):not(.rirs)",
+                              ".asninfo.prefixes:not(.geohistory):not(.rirs)")
+    events = []
+    if not root:
+        return events
+    for row in root.select(":scope > .line"):
+        cells = row.find_all("div", recursive=False)
+        asn = cells[0].get_text(" ", strip=True) if cells else ""
+        if not re.fullmatch(r"AS\d+", asn):
+            continue
+        country, region = ping0_country(row.select_one(".country"))
+        first_seen = ping0_date(cells[4].get_text(" ", strip=True)) if len(cells) > 4 else ""
+        last_seen = ping0_date(cells[5].get_text(" ", strip=True)) if len(cells) > 5 else first_seen
+        events.append({
+            "asn": asn,
+            "org": cells[2].get_text(" ", strip=True) if len(cells) > 2 else "",
+            "country": country,
+            "region": region,
+            "first_seen": first_seen,
+            "last_seen": last_seen or first_seen,
+        })
+    return events
+
+
 def parse_ping0(soup, ip):
     title = soup.title.get_text(" ", strip=True) if soup.title else ""
     if not matches_ip(title.partition("-")[0], ip):
@@ -818,9 +882,15 @@ def parse_ping0(soup, ip):
     native = fields.get("原生 IP", "")
     shared = re.search(r"\b\d[\d,]*\s*(?:[-–—~～]\s*\d[\d,]*|\+)?", fields.get("共享人数", ""))
     location = re.split(r"错误提交|探测时间", fields.get("IP 位置", ""), maxsplit=1)[0].strip()
-    locations = dict.fromkeys(tag.get_text(" ", strip=True)
-                              for tag in soup.select(".geohistory > .line > .country"))
-    asns = {tag.get_text(" ", strip=True) for tag in soup.select(".prefixes > .line > div:first-child")}
+    location_events = ping0_location_history(soup)
+    asn_events = ping0_asn_history(soup)
+    locations = dict.fromkeys(event["location"] for event in location_events if event.get("location"))
+    if not locations:
+        locations = dict.fromkeys(tag.get_text(" ", strip=True)
+                                  for tag in soup.select(".geohistory > .line > .country"))
+    asns = {event["asn"] for event in asn_events if event.get("asn")}
+    if not asns:
+        asns = {tag.get_text(" ", strip=True) for tag in soup.select(".prefixes > .line > div:first-child")}
     registered = set()
     for row in soup.select(".rirs > .line.valid"):
         columns = row.select(".country")
@@ -835,6 +905,8 @@ def parse_ping0(soup, ip):
                   ip_category=next((tag for tag in labels if tag in ("家庭宽带 IP", "IDC机房 IP", "商业宽带 IP", "企业宽带 IP")), ""),
                   shared_users=shared[0].strip() if shared else "", location=location,
                   location_history=list(filter(None, locations)),
+                  location_history_events=location_events,
+                  asn_history=asn_events,
                   asn_history_count=sum(bool(re.fullmatch(r"AS\d+", value)) for value in asns),
                   registered_country=next(iter(registered)) if len(registered) == 1 else "",
                   asn_type=network_role(owner), org_type=network_role(company),
@@ -2136,7 +2208,7 @@ def normalize_archived_windows(data):
 
 
 def region_names(codes):
-    return "、".join(REGIONS.get(code, code) for code in sorted(codes))
+    return "、".join(REGIONS.get(code) or COUNTRY_LABELS.get(code, code) for code in sorted(codes))
 
 
 def locality_conclusion(geos, registrations, target, native):
@@ -2246,13 +2318,24 @@ def node_analysis(node):
         lines.append(f"避坑名单 · {pitfalls['asn_code']}（{pitfalls['academic_asn']}）")
     if pitfalls["lease_hits"]:
         lines.append("租赁伪装警告 · " + "、".join(pitfalls["lease_hits"][:3]))
-    if len(pitfalls["history_regions"]) >= 2 or pitfalls["asn_history_count"] >= 3:
+    drift = pitfalls.get("drift") or {}
+    if drift.get("veto"):
         drift_parts = []
-        if len(pitfalls["history_regions"]) >= 2:
-            drift_parts.append(f"历史定位跨 {len(pitfalls['history_regions'])} 个国家/地区（{region_names(pitfalls['history_regions'])}）")
+        if len(drift.get("recent_regions") or pitfalls["history_regions"]) >= 2 or len(pitfalls["history_regions"]) >= 2:
+            shown = drift.get("recent_regions") or pitfalls["history_regions"]
+            drift_parts.append(f"历史定位跨 {len(shown)} 个国家/地区（{region_names(shown)}）")
         if pitfalls["asn_history_count"] >= 3:
             drift_parts.append(f"变更过 {pitfalls['asn_history_count']} 个 ASN")
         lines.append("漂流轨迹警告 · " + "，".join(drift_parts) + "（典型租借漂流段）")
+    elif drift.get("nearby_history"):
+        lines.append("邻区记录 · 历史定位含 " + region_names(pitfalls["history_regions"]) + "，当前仍按目标市场验收")
+    elif drift.get("asn_churn") or drift.get("stale_cross"):
+        churn_parts = []
+        if drift.get("stale_cross"):
+            churn_parts.append("历史曾跨 " + region_names(pitfalls["history_regions"]) + "，已超过一年")
+        if pitfalls["asn_history_count"] >= 3:
+            churn_parts.append(f"变更过 {pitfalls['asn_history_count']} 个 ASN")
+        lines.append("过户轨迹 · " + "，".join(churn_parts) + "（未见近一年跨区）")
     if pitfalls["hosting_rdns"] and info.get("hostname"):
         lines.append(f"反向解析提醒 · {info['hostname']} 含机房/主机关键词")
     evidence = [info.get("asn"), rdap.get("holder") or rdap.get("name"), native]
@@ -2658,7 +2741,9 @@ def markdown(nodes, include_bindings, single):
     lines = [f"# {title}", "", f"- 生成时间：{now()}",
              f"- 节点数：{len(nodes)} · 网段数：{len(groups)}", "",
              "评分标准 v1.2。RDAP 25 分，IPinfo 25 分，Scamalytics 25 分，Ping0 25 分。"
-             "已返回来源的缺失细项计 0 分。整个来源未返回时按已返回来源的权重折算。命中红线最高 45 分。", ""]
+             "已返回来源的缺失细项计 0 分。整个来源未返回时按已返回来源的权重折算。"
+             "近一年跨出目标市场的漂流命中红线最高 45 分。美加邻区互见不按跨区漂流处理。"
+             "同一国家多次 ASN 过户最高 75 分。", ""]
     for node in nodes:
         info, scam, ping, rdap = (node["sources"][key] for key, _, _ in ROUNDS)
         ev = node["evaluation"]
@@ -4514,7 +4599,7 @@ PAGE = """<!doctype html>
   <ul class="analysis-lines" id="analysis-lines"></ul>
   <details class="grading-details" id="grading-details">
     <summary>评分依据</summary>
-    <p>评分标准 v1.2。RDAP 25 分，IPinfo 25 分，Scamalytics 25 分，Ping0 25 分。缺失细项计 0 分。命中红线最高 45 分。</p>
+    <p>评分标准 v1.2。RDAP 25 分，IPinfo 25 分，Scamalytics 25 分，Ping0 25 分。缺失细项计 0 分。近一年跨出目标市场的漂流命中红线最高 45 分。美加邻区互见不按跨区漂流处理。同一国家多次 ASN 过户最高 75 分。</p>
     <ul id="grade-reasons"></ul>
   </details>
   <div class="dialog-actions" id="analysis-actions" hidden>

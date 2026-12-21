@@ -133,7 +133,7 @@ ADDRESS_MARKERS = {
     "FR": ("france", "paris", "法国", "法國"),
     "NL": ("netherlands", "amsterdam", "荷兰", "荷蘭"),
     "KR": ("south korea", "seoul", "韩国", "韓國"),
-    "AU": ("australia", "sydney", "澳大利亚", "澳洲"),
+    "AU": ("australia", "sydney", "澳大利亚", "澳大利耶", "澳洲"),
     "TH": ("thailand", "bangkok", "chiang mai", "nonthaburi", "泰国", "泰國", "曼谷"),
     "VN": ("vietnam", "viet nam", "hanoi", "ha noi", "ho chi minh", "da nang", "越南", "河内", "河內", "胡志明"),
     "UY": ("uruguay", "montevideo", "乌拉圭"),
@@ -143,6 +143,116 @@ US_STATE_ZIP_RE = re.compile(
 )
 COUNTRY_CALLING_CODES = {"SG": "65", "TW": "886", "HK": "852", "JP": "81", "KR": "82",
                          "TH": "66", "VN": "84", "CN": "86", "US": "1", "CA": "1", "GB": "44", "AU": "61", "DE": "49"}
+DRIFT_WINDOW_DAYS = 365
+ASN_CHURN_CAP = 75
+NEARBY_MARKETS = (frozenset({"US", "CA"}),)
+COUNTRY_LABELS = {
+    "AU": "澳大利亚", "RO": "罗马尼亚", "SG": "新加坡", "TW": "台湾", "HK": "香港", "US": "美国",
+    "JP": "日本", "KR": "韩国", "GB": "英国", "DE": "德国", "CA": "加拿大", "CN": "中国大陆",
+    "FR": "法国", "NL": "荷兰", "UY": "乌拉圭", "NZ": "新西兰", "IN": "印度", "ID": "印度尼西亚",
+    "MY": "马来西亚", "PH": "菲律宾", "TH": "泰国", "VN": "越南", "MO": "澳门", "IT": "意大利",
+    "ES": "西班牙", "PT": "葡萄牙", "IE": "爱尔兰", "BE": "比利时", "CH": "瑞士", "AT": "奥地利",
+    "SE": "瑞典", "NO": "挪威", "FI": "芬兰", "DK": "丹麦", "PL": "波兰", "CZ": "捷克",
+    "UA": "乌克兰", "RU": "俄罗斯", "TR": "土耳其", "IL": "以色列", "AE": "阿联酋", "SA": "沙特阿拉伯",
+    "BR": "巴西", "MX": "墨西哥", "AR": "阿根廷", "CL": "智利", "ZA": "南非", "BG": "保加利亚",
+    "HU": "匈牙利", "GR": "希腊", "LU": "卢森堡", "LT": "立陶宛", "LV": "拉脱维亚", "EE": "爱沙尼亚",
+    "MD": "摩尔多瓦", "RS": "塞尔维亚", "HR": "克罗地亚", "SK": "斯洛伐克", "SI": "斯洛文尼亚",
+    "CY": "塞浦路斯", "MT": "马耳他", "IS": "冰岛", "KH": "柬埔寨", "MM": "缅甸", "LA": "老挝",
+    "BD": "孟加拉国", "PK": "巴基斯坦", "LK": "斯里兰卡", "NP": "尼泊尔", "MN": "蒙古",
+    "KZ": "哈萨克斯坦", "GE": "格鲁吉亚", "AM": "亚美尼亚", "AZ": "阿塞拜疆", "NG": "尼日利亚",
+    "KE": "肯尼亚", "EG": "埃及", "MA": "摩洛哥", "PA": "巴拿马", "CR": "哥斯达黎加",
+    "CO": "哥伦比亚", "PE": "秘鲁", "VE": "委内瑞拉", "EC": "厄瓜多尔",
+}
+COUNTRY_ALIASES = {
+    "AU": ("australia", "澳大利亚", "澳大利耶", "澳洲"),
+    "RO": ("romania", "românia", "romaniya", "罗马尼亚", "罗马尼耶"),
+    "SG": ("singapore", "新加坡"),
+    "TW": ("taiwan", "台湾", "台灣", "臺灣"),
+    "HK": ("hong kong", "香港"),
+    "US": ("united states", "america", "美国", "美國"),
+    "JP": ("japan", "日本"),
+    "KR": ("south korea", "korea", "韩国", "韓國"),
+    "GB": ("united kingdom", "great britain", "england", "英国", "英國"),
+    "DE": ("germany", "德国", "德國"),
+    "CA": ("canada", "加拿大"),
+    "CN": ("china", "中国大陆", "中国", "中國"),
+    "FR": ("france", "法国", "法國"),
+    "NL": ("netherlands", "holland", "荷兰", "荷蘭"),
+    "UY": ("uruguay", "乌拉圭"),
+    "NZ": ("new zealand", "新西兰", "紐西蘭"),
+    "IN": ("india", "印度"),
+    "ID": ("indonesia", "印度尼西亚", "印尼"),
+    "MY": ("malaysia", "马来西亚", "馬來西亞"),
+    "PH": ("philippines", "菲律宾", "菲律賓"),
+    "TH": ("thailand", "泰国", "泰國"),
+    "VN": ("vietnam", "越南"),
+    "MO": ("macau", "macao", "澳门", "澳門"),
+    "IT": ("italy", "意大利"),
+    "ES": ("spain", "西班牙"),
+    "PT": ("portugal", "葡萄牙"),
+    "IE": ("ireland", "爱尔兰", "愛爾蘭"),
+    "BE": ("belgium", "比利时", "比利時"),
+    "CH": ("switzerland", "瑞士"),
+    "AT": ("austria", "奥地利", "奧地利"),
+    "SE": ("sweden", "瑞典"),
+    "NO": ("norway", "挪威"),
+    "FI": ("finland", "芬兰", "芬蘭"),
+    "DK": ("denmark", "丹麦", "丹麥"),
+    "PL": ("poland", "波兰", "波蘭"),
+    "CZ": ("czech", "捷克"),
+    "UA": ("ukraine", "乌克兰", "烏克蘭"),
+    "RU": ("russia", "俄罗斯", "俄羅斯"),
+    "TR": ("turkey", "土耳其"),
+    "IL": ("israel", "以色列"),
+    "AE": ("united arab emirates", "uae", "阿联酋", "阿聯酋"),
+    "SA": ("saudi arabia", "沙特"),
+    "BR": ("brazil", "巴西"),
+    "MX": ("mexico", "墨西哥"),
+    "AR": ("argentina", "阿根廷"),
+    "CL": ("chile", "智利"),
+    "ZA": ("south africa", "南非"),
+    "BG": ("bulgaria", "保加利亚"),
+    "HU": ("hungary", "匈牙利"),
+    "GR": ("greece", "希腊"),
+    "LU": ("luxembourg", "卢森堡"),
+    "LT": ("lithuania", "立陶宛"),
+    "LV": ("latvia", "拉脱维亚"),
+    "EE": ("estonia", "爱沙尼亚"),
+    "MD": ("moldova", "摩尔多瓦"),
+    "RS": ("serbia", "塞尔维亚"),
+    "HR": ("croatia", "克罗地亚"),
+    "SK": ("slovakia", "斯洛伐克"),
+    "SI": ("slovenia", "斯洛文尼亚"),
+    "CY": ("cyprus", "塞浦路斯"),
+    "MT": ("malta", "马耳他"),
+    "IS": ("iceland", "冰岛"),
+    "KH": ("cambodia", "柬埔寨"),
+    "MM": ("myanmar", "burma", "缅甸"),
+    "LA": ("laos", "老挝"),
+    "BD": ("bangladesh", "孟加拉"),
+    "PK": ("pakistan", "巴基斯坦"),
+    "LK": ("sri lanka", "斯里兰卡"),
+    "NP": ("nepal", "尼泊尔"),
+    "MN": ("mongolia", "蒙古"),
+    "KZ": ("kazakhstan", "哈萨克斯坦"),
+    "GE": ("georgia", "格鲁吉亚"),
+    "AM": ("armenia", "亚美尼亚"),
+    "AZ": ("azerbaijan", "阿塞拜疆"),
+    "NG": ("nigeria", "尼日利亚"),
+    "KE": ("kenya", "肯尼亚"),
+    "EG": ("egypt", "埃及"),
+    "MA": ("morocco", "摩洛哥"),
+    "PA": ("panama", "巴拿马"),
+    "CR": ("costa rica", "哥斯达黎加"),
+    "CO": ("colombia", "哥伦比亚"),
+    "PE": ("peru", "秘鲁"),
+    "VE": ("venezuela", "委内瑞拉"),
+    "EC": ("ecuador", "厄瓜多尔"),
+}
+COUNTRY_ALIAS_INDEX = tuple(sorted(
+    ((alias.casefold(), region) for region, aliases in COUNTRY_ALIASES.items() for alias in aliases),
+    key=lambda item: len(item[0]), reverse=True,
+))
 
 
 def text(value):
@@ -184,11 +294,170 @@ def address_regions(address):
     return regions
 
 
+def country_code_from_label(value):
+    raw = text(value)
+    if re.fullmatch(r"[A-Za-z]{2}", raw):
+        return raw.upper()
+    folded = raw.casefold()
+    if not folded:
+        return ""
+    for alias, region in COUNTRY_ALIAS_INDEX:
+        if alias in folded:
+            return region
+    return ""
+
+
+def country_label(code):
+    return COUNTRY_LABELS.get(code, code)
+
+
+def history_date(value):
+    match = re.search(r"(20\d{2}-\d{2}-\d{2})", text(value))
+    if not match:
+        return None
+    try:
+        return date.fromisoformat(match[1])
+    except ValueError:
+        return None
+
+
 def history_regions(locations):
     regions = set()
     for item in locations or []:
-        regions.update(address_regions(item))
+        region = country_code_from_label(item)
+        if region:
+            regions.add(region)
+        else:
+            regions.update(address_regions(item))
     return regions
+
+
+def _event_region(event, *keys):
+    if not isinstance(event, dict):
+        return country_code_from_label(event)
+    region = code(event.get("region"))
+    if region:
+        return region
+    for key in keys:
+        region = country_code_from_label(event.get(key))
+        if region:
+            return region
+    return ""
+
+
+def _in_drift_window(seen, checked):
+    return bool(seen and checked and 0 <= (checked - seen).days <= DRIFT_WINDOW_DAYS)
+
+
+def home_market(*anchors):
+    homes = {code(anchor) or country_code_from_label(anchor) for anchor in anchors if anchor}
+    homes.discard("")
+    allowed = set(homes)
+    for home in homes:
+        for market in NEARBY_MARKETS:
+            if home in market:
+                allowed.update(market)
+    return allowed
+
+
+def crosses_home_market(regions, *anchors):
+    regs = {code(region) or country_code_from_label(region) for region in regions or [] if region}
+    regs.discard("")
+    if not regs:
+        return False
+    allowed = home_market(*anchors)
+    if allowed:
+        return bool(regs - allowed)
+    return len(regs) >= 2
+
+
+def assess_ping_drift(ping, checked_at=None, target=None):
+    ping = ping or {}
+    checked = history_date(checked_at) or date.today()
+    target = code(target)
+    location_events = ping.get("location_history_events") if isinstance(ping.get("location_history_events"), list) else []
+    asn_events = ping.get("asn_history") if isinstance(ping.get("asn_history"), list) else []
+    location_names = ping.get("location_history") if isinstance(ping.get("location_history"), list) else []
+    asn_hist = ping.get("asn_history_count") if type(ping.get("asn_history_count")) is int else 0
+    if asn_events:
+        asn_hist = max(asn_hist, len({text(item.get("asn")).upper() for item in asn_events if isinstance(item, dict) and item.get("asn")}))
+
+    history_regs = history_regions(location_names)
+    dated_location_regs, recent_location_regs = set(), set()
+    undated_location = not location_events
+    for event in location_events:
+        region = _event_region(event, "location", "country")
+        seen = history_date(event.get("seen_at") if isinstance(event, dict) else "")
+        if region:
+            history_regs.add(region)
+            dated_location_regs.add(region)
+            if _in_drift_window(seen, checked):
+                recent_location_regs.add(region)
+            elif seen is None:
+                undated_location = True
+
+    recent_asn_regs, dated_asn_regs = set(), set()
+    undated_asn = bool(asn_events)
+    for event in asn_events:
+        if not isinstance(event, dict):
+            continue
+        region = _event_region(event, "country", "location")
+        first_seen, last_seen = history_date(event.get("first_seen")), history_date(event.get("last_seen"))
+        if region:
+            history_regs.add(region)
+            dated_asn_regs.add(region)
+        if first_seen or last_seen:
+            undated_asn = False
+            if region and (_in_drift_window(last_seen, checked) or _in_drift_window(first_seen, checked)):
+                recent_asn_regs.add(region)
+        elif region:
+            undated_asn = True
+
+    current_region = country_code_from_label(ping.get("location"))
+    recent_regs = set(recent_location_regs) | set(recent_asn_regs)
+    dated = bool(location_events or asn_events)
+    anchors = (target, current_region)
+    recent_cross = bool(recent_regs) and crosses_home_market(recent_regs | ({current_region} - {""}), *anchors)
+    undated_location_regs = history_regions(location_names)
+    undated_cross = (not dated and crosses_home_market(undated_location_regs, *anchors)) or (
+        dated and undated_location and crosses_home_market(undated_location_regs, *anchors) and not recent_location_regs
+    ) or (dated and undated_asn and crosses_home_market(dated_asn_regs, *anchors) and not recent_asn_regs)
+    veto = recent_cross or undated_cross
+    nearby_history = (not veto) and len(history_regs) >= 2 and not crosses_home_market(history_regs, *anchors)
+    stale_cross = (not veto) and (not nearby_history) and crosses_home_market(history_regs, *anchors)
+    asn_churn = (not veto) and asn_hist >= 3
+    labels = "、".join(country_label(region) for region in sorted(recent_regs or history_regs))
+    if recent_cross:
+        reason = f"Ping0 近 {DRIFT_WINDOW_DAYS} 天历史定位或 ASN 跨出目标市场（{labels}），存在频繁跨区漂流风险。"
+    elif undated_cross:
+        reason = f"Ping0 历史定位跨出目标市场（{'、'.join(country_label(region) for region in sorted(history_regs))}），存在频繁跨区漂流风险。"
+    else:
+        reason = ""
+    notes = []
+    if nearby_history:
+        notes.append(
+            f"Ping0 历史定位含 {'、'.join(country_label(region) for region in sorted(history_regs))}，"
+            "属美加邻区记录，不按跨区漂流红线处理。"
+        )
+    if stale_cross:
+        notes.append(
+            f"Ping0 历史曾跨 {'、'.join(country_label(region) for region in sorted(history_regs))}，"
+            f"最近一次跨区已超过 {DRIFT_WINDOW_DAYS} 天。"
+        )
+    if asn_churn:
+        notes.append(f"Ping0 记录到 {asn_hist} 个 ASN 历史变更，未见近一年跨区，按多次过户最高 {ASN_CHURN_CAP} 分。")
+    return {
+        "history_regions": history_regs,
+        "recent_regions": recent_regs,
+        "asn_history_count": asn_hist,
+        "veto": veto,
+        "reason": reason,
+        "stale_cross": stale_cross,
+        "nearby_history": nearby_history,
+        "asn_churn": asn_churn,
+        "notes": notes,
+        "checked_at": checked.isoformat(),
+    }
 
 
 def detect_lease_pool_hits(rdap_identity):
@@ -222,8 +491,7 @@ def detect_pitfalls(node):
     if isinstance(rdap.get("address_regions"), list):
         addr_regs.update(code(value) for value in rdap["address_regions"])
     addr_regs.discard("")
-    hist_regs = history_regions(ping.get("location_history"))
-    asn_hist = ping.get("asn_history_count") if type(ping.get("asn_history_count")) is int else 0
+    drift = assess_ping_drift(ping, ping.get("checked_at") or node.get("checked_at"), target)
     return {
         "asn_code": asn_code,
         "non_residential_asn": non_res_asn_desc,
@@ -236,8 +504,9 @@ def detect_pitfalls(node):
         "registry": registry,
         "expected_registry": expected_registry,
         "address_regions": addr_regs,
-        "history_regions": hist_regs,
-        "asn_history_count": asn_hist,
+        "history_regions": drift["history_regions"],
+        "asn_history_count": drift["asn_history_count"],
+        "drift": drift,
     }
 
 
@@ -466,12 +735,9 @@ def score_ip(node, region_label):
     lease_hits = detect_lease_pool_hits(rdap_identity)
     if lease_hits:
         vetoes.append(("租借广播池", "RDAP 命中 IPv4 租赁池/壳公司伪装特征：" + "、".join(lease_hits[:3]) + "。"))
-    hist_regs = history_regions(ping.get("location_history"))
-    asn_hist = ping.get("asn_history_count") if type(ping.get("asn_history_count")) is int else 0
-    if len(hist_regs) >= 2:
-        vetoes.append(("漂流广播段", f"Ping0 历史定位跨 {len(hist_regs)} 个国家/地区（{'、'.join(sorted(hist_regs))}），存在频繁跨区漂流风险。"))
-    elif asn_hist >= 3:
-        vetoes.append(("漂流广播段", f"Ping0 记录到 {asn_hist} 个 ASN 历史变更，存在租借频繁转手风险。"))
+    drift = assess_ping_drift(ping, ping.get("checked_at") or node.get("checked_at"), target)
+    if drift["veto"]:
+        vetoes.append(("漂流广播段", drift["reason"]))
     if target and info_country and scam_country and info_country != target and scam_country != target:
         vetoes.append(("地区不符", f"IPinfo（{info_country}）与 Scamalytics（{scam_country}）均偏离目标地区 {target}。"))
     if risky_proxies:
@@ -548,6 +814,12 @@ def score_ip(node, region_label):
             score = 75
             cap_label = "高共享封顶"
         cap_reasons.append(f"Ping0 共享人数达到 1000+（{shared_raw}），存在高共享连坐风险，最高封顶 75 分并锁定为有条件通过。")
+    if drift["asn_churn"] and not vetoes and score is not None:
+        if score > ASN_CHURN_CAP:
+            score = ASN_CHURN_CAP
+        cap_reasons.extend(drift["notes"])
+    elif (drift["stale_cross"] or drift.get("nearby_history")) and not vetoes:
+        cap_reasons.extend(note for note in drift["notes"] if note not in cap_reasons)
     is_hosting_ip = bool(hosting or idc or (not vetoes and label.endswith("机房托管")))
     if is_hosting_ip and not vetoes and score is not None and score > 70:
         score = 70

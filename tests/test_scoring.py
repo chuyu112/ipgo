@@ -4,7 +4,7 @@ import unittest
 from bs4 import BeautifulSoup
 
 import matrix_ip_auditor as app
-from ipgo_scoring import BLACKLISTS, PRIVACY_FLAGS, share_points
+from ipgo_scoring import BLACKLISTS, PRIVACY_FLAGS, country_code_from_label, history_regions, share_points
 
 
 def sample(ip, region="SG"):
@@ -389,7 +389,8 @@ class ScoringStandardTests(unittest.TestCase):
         node["sources"]["ipinfo"].update(country="AU", asn="AS154329", asn_type="HOSTING", hosting=True)
         node["sources"]["scamalytics"].update(country="AU", score=0, server="No")
         node["sources"]["ping0"].update(risk_pct=23, native_type="原生 IP", ip_category="家庭宽带 IP",
-                                        shared_users="1 - 10", asn_history_count=4)
+                                        shared_users="1 - 10", location_history=["澳大利亚", "罗马尼亚"],
+                                        asn_history_count=4)
         grade = grading(node)
         self.assertEqual(grade["total_score"], 45)
         self.assertGreater(grade["raw_score"], 45)
@@ -445,6 +446,167 @@ class ScoringStandardTests(unittest.TestCase):
         rdap = app.rdap_data(raw_rdap, "180.128.16.0")
         self.assertEqual((rdap["status"], rdap["country"], rdap["registry"], rdap["name"]),
                          ("ok", "TH", "APNIC", "WORLDINTH"))
+
+    def test_history_country_names_include_romania(self):
+        self.assertEqual(country_code_from_label("罗马尼亚"), "RO")
+        self.assertEqual(country_code_from_label("罗马尼耶"), "RO")
+        self.assertEqual(country_code_from_label("Romania"), "RO")
+        self.assertEqual(country_code_from_label("romaniya"), "RO")
+        self.assertEqual(country_code_from_label("România"), "RO")
+        self.assertEqual(history_regions(["澳大利亚", "罗马尼亚"]), {"AU", "RO"})
+        self.assertEqual(history_regions(["Australia", "romaniya"]), {"AU", "RO"})
+
+    def test_recent_cross_country_drift_still_vetoes(self):
+        node = sample("203.21.65.0", "AU")
+        node["checked_at"] = "2026-06-01T00:00:00+08:00"
+        node["sources"]["rdap"].update(country="AU", holder="Phoenix Business Solutions Australia Pty Ltd",
+                                      holder_address="73 Discovery Drive Helensvale Queensland")
+        node["sources"]["ipinfo"].update(country="AU", asn="AS154329", asn_type="HOSTING", hosting=True,
+                                         org="AS154329 Phoenix Business Solutions Australia Pty Ltd")
+        node["sources"]["scamalytics"]["country"] = "AU"
+        node["sources"]["ping0"].update(
+            location="澳大利亚 维多利亚州 墨尔本",
+            location_history=["澳大利亚", "罗马尼亚"],
+            location_history_events=[
+                {"location": "澳大利亚", "region": "AU", "seen_at": "2026-05-01"},
+                {"location": "罗马尼亚", "region": "RO", "seen_at": "2025-11-02"},
+            ],
+            asn_history_count=4,
+            asn_history=[
+                {"asn": "AS154329", "region": "AU", "country": "澳大利亚", "first_seen": "2025-12-01", "last_seen": "2026-06-01"},
+                {"asn": "AS208185", "region": "RO", "country": "罗马尼亚", "first_seen": "2025-10-01", "last_seen": "2025-11-12"},
+            ],
+        )
+        grade = grading(node)
+        self.assertTrue(grade["is_vetoed"])
+        self.assertEqual((grade["status_label"], grade["verdict"], grade["total_score"]), ("漂流广播段", "FAIL", 45))
+        self.assertIn("罗马尼亚", grade["veto_reasons"][0])
+
+    def test_stale_cross_country_and_asn_churn_are_not_redlined(self):
+        node = sample("203.21.65.0", "AU")
+        node["checked_at"] = "2026-12-21T17:39:14+08:00"
+        node["sources"]["rdap"].update(
+            country="AU", holder="Phoenix Business Solutions Australia Pty Ltd",
+            holder_address="73 Discovery Drive", contact_address="73 Discovery Drive, Helensvale Queensland 4212",
+            registered_at="2023-08-17", abuse_email="abuse@mountford.org", abuse_verified=True,
+        )
+        node["sources"]["ipinfo"].update(
+            country="AU", city="Adelaide", asn="AS154329", asn_type="HOSTING", hosting=True, privacy=True,
+            org="AS154329 Phoenix Business Solutions Australia Pty Ltd", hostname="", hosted_domains=0,
+        )
+        node["sources"]["scamalytics"].update(country="AU", score=0, server="No")
+        node["sources"]["ping0"].update(
+            risk_pct=23, native_type="原生 IP", ip_category="家庭宽带 IP", shared_users="1 - 10",
+            location="澳大利亚 维多利亚州 墨尔本",
+            location_history=["澳大利亚", "罗马尼亚"],
+            location_history_events=[
+                {"location": "澳大利亚", "region": "AU", "seen_at": "2025-11-27"},
+                {"location": "罗马尼亚", "region": "RO", "seen_at": "2025-11-02"},
+                {"location": "澳大利亚", "region": "AU", "seen_at": "2025-08-31"},
+            ],
+            asn_history_count=4,
+            asn_history=[
+                {"asn": "AS154329", "region": "AU", "country": "澳大利亚", "first_seen": "2025-12-01", "last_seen": "2026-12-21"},
+                {"asn": "AS208185", "region": "RO", "country": "罗马尼亚", "first_seen": "2025-10-01", "last_seen": "2025-11-12"},
+                {"asn": "AS34450", "region": "RO", "country": "罗马尼亚", "first_seen": "2025-09-24", "last_seen": "2025-09-29"},
+                {"asn": "AS17728", "region": "AU", "country": "澳大利亚", "first_seen": "", "last_seen": "2025-09-22"},
+            ],
+        )
+        node["evaluation"] = app.evaluate(node)
+        grade = node["evaluation"]["grading"]
+        self.assertFalse(grade["is_vetoed"])
+        self.assertEqual(grade["verdict"], "CONDITIONAL")
+        self.assertEqual(grade["total_score"], 70)
+        analysis = "\n".join(app.node_analysis(node)["lines"])
+        self.assertIn("过户轨迹", analysis)
+        self.assertNotIn("漂流轨迹警告", analysis)
+        self.assertTrue(any("超过 365 天" in note or "多次过户" in note for note in grade["cap_reasons"]))
+
+    def test_same_country_asn_churn_caps_without_failing(self):
+        node = sample("61.13.169.237")
+        node["sources"]["ping0"].update(
+            asn_history_count=4,
+            asn_history=[
+                {"asn": "AS1", "region": "SG", "last_seen": "2026-11-01"},
+                {"asn": "AS2", "region": "SG", "last_seen": "2026-10-01"},
+                {"asn": "AS3", "region": "SG", "last_seen": "2026-09-01"},
+                {"asn": "AS4", "region": "SG", "last_seen": "2026-08-01"},
+            ],
+            location_history=["新加坡"],
+            location_history_events=[{"location": "新加坡", "region": "SG", "seen_at": "2026-11-01"}],
+        )
+        grade = grading(node)
+        self.assertFalse(grade["is_vetoed"])
+        self.assertEqual(grade["total_score"], 75)
+        self.assertEqual(grade["verdict"], "CONDITIONAL")
+
+    def test_undated_multi_country_history_still_vetoes(self):
+        node = sample("61.13.169.237")
+        node["sources"]["ping0"].update(location_history=["新加坡", "罗马尼亚"], asn_history_count=2)
+        grade = grading(node)
+        self.assertTrue(grade["is_vetoed"])
+        self.assertEqual(grade["total_score"], 45)
+
+    def test_us_canada_history_is_not_cross_market_drift(self):
+        node = sample("38.110.196.184", "US")
+        node["checked_at"] = "2026-12-21T17:47:35+08:00"
+        node["sources"]["rdap"].update(
+            registry="ARIN", country="", holder="Cogent Communications, LLC",
+            holder_address="2450 N Street NW Washington DC 20037 United States",
+            contact_address="2450 N street, NW Washington DC 20037 United States",
+            name="COGENT-A", registered_at="1991-04-16", allocation_type="DIRECT ALLOCATION",
+            abuse_email="abuse@cogentco.com", address_regions=["US"],
+        )
+        node["sources"]["ipinfo"].update(
+            country="US", city="Washington", asn="AS6079", org="AS6079 RCN", asn_type="ISP",
+            hosting=False, privacy=False, hostname="", hosted_domains=0,
+        )
+        node["sources"]["scamalytics"].update(country="US", score=0, server="Yes")
+        node["sources"]["ping0"].update(
+            risk_pct=9, native_type="原生 IP", ip_category="家庭宽带 IP", shared_users="1 - 10",
+            location="美国 马里兰州 拉纳姆", registered_country="US",
+            location_history=["美国", "加拿大"], asn_history_count=2,
+            asn_type="ISP", org_type="ISP", company="ISP Cogent Communications, LLC",
+        )
+        node["evaluation"] = app.evaluate(node)
+        grade = node["evaluation"]["grading"]
+        self.assertFalse(grade["is_vetoed"])
+        self.assertEqual(grade["subtotal"], 91)
+        self.assertEqual((grade["status_label"], grade["verdict"], grade["total_score"]),
+                         ("美国商宽", "PASS", 91))
+        analysis = "\n".join(app.node_analysis(node)["lines"])
+        self.assertIn("邻区记录", analysis)
+        self.assertNotIn("漂流轨迹警告", analysis)
+
+    def test_ping0_parser_keeps_dated_asn_and_location_history(self):
+        ip = "203.21.65.0"
+        page = BeautifulSoup(
+            f"<title>{ip} - Ping0</title>"
+            "<div class='line'><div class='name'>风控值</div><div class='content'>23% 纯净</div></div>"
+            "<div class='line'><div class='name'>原生 IP</div><div class='content'>原生 IP</div></div>"
+            "<div class='line'><div class='name'>IP 位置</div><div class='content'>澳大利亚 维多利亚州 墨尔本</div></div>"
+            "<div class='asninfo prefixes'>"
+            "<div class='line valid'><div>AS154329</div><div>203.21.65.0/24</div><div>Phoenix</div>"
+            "<div class='country'><img src='https://cdn.ping0.cc/images/flags/au.png'>澳大利亚</div>"
+            "<div>📅 2025-12-01 20:26</div><div>📅 2026-12-21 08:36</div></div>"
+            "<div class='line invalid'><div>AS208185</div><div>203.21.65.0/24</div><div>Net Gate</div>"
+            "<div class='country'><img src='https://cdn.ping0.cc/images/flags/ro.png'>罗马尼亚</div>"
+            "<div>📅 2025-10-01 08:34</div><div>📅 2025-11-12 20:26</div></div>"
+            "</div>"
+            "<div class='asninfo prefixes geohistory'>"
+            "<div class='line valid'><div>203.21.65.0/24</div>"
+            "<div class='country'><img src='https://cdn.ping0.cc/images/flags/ro.png'>罗马尼亚</div>"
+            "<div>📅 2025-11-02</div></div>"
+            "</div>",
+            "html.parser",
+        )
+        parsed = app.parse_ping0(page, ip)
+        self.assertEqual(parsed["asn_history_count"], 2)
+        self.assertEqual([item["region"] for item in parsed["asn_history"]], ["AU", "RO"])
+        self.assertEqual(parsed["asn_history"][1]["last_seen"], "2025-11-12")
+        self.assertEqual(parsed["location_history"], ["罗马尼亚"])
+        self.assertEqual(parsed["location_history_events"][0]["seen_at"], "2025-11-02")
+        self.assertEqual(app.location_region("罗马尼亚"), "RO")
 
 
 if __name__ == "__main__":
