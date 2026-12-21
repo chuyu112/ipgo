@@ -48,7 +48,7 @@ from ipgo_scoring import (BLACKLISTS, COUNTRY_LABELS, PRIVACY_FLAGS, SOURCE_NAME
 
 
 DATA_FILE = Path(os.environ.get("IP_AUDITOR_DATA_FILE", Path(__file__).with_name("matrix_nodes.json")))
-APP_VERSION = os.environ.get("IP_AUDITOR_VERSION", "").strip() or "1.2.32"
+APP_VERSION = os.environ.get("IP_AUDITOR_VERSION", "").strip() or "1.2.33"
 MAC_CHROME = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 HOST = "127.0.0.1"
 IPPURE_HOME = "https://ippure.com/"
@@ -309,8 +309,8 @@ def location_region(value):
         "DE": ("germany", "frankfurt", "berlin"),
         "CA": ("canada", "toronto", "vancouver"),
         "AU": ("australia", "sydney", "melbourne"),
-        "TH": ("thailand", "bangkok", "chiang mai", "泰國"),
-        "VN": ("vietnam", "viet nam", "hanoi", "ha noi", "ho chi minh"),
+        "TH": ("thailand", "bangkok", "chiang mai", "泰國", "曼谷"),
+        "VN": ("vietnam", "viet nam", "hanoi", "ha noi", "ho chi minh", "河内", "河內", "胡志明"),
         "CN": ("china", "中国"),
     }
     return next((code for code, name in REGIONS.items()

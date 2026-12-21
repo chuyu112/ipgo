@@ -403,9 +403,29 @@ class ScoringStandardTests(unittest.TestCase):
         self.assertEqual(app.window_region("越南"), "VN")
         self.assertEqual(app.location_region("泰国 曼谷"), "TH")
         self.assertEqual(app.location_region("越南 河内"), "VN")
+        self.assertEqual(app.location_region("曼谷"), "TH")
+        self.assertEqual(app.location_region("胡志明"), "VN")
         self.assertEqual(app.registry_for("https://rdap.vnnic.vn/ip/163.227.2.149"), "APNIC")
         self.assertIn("VN", app.address_regions("Ha Noi, VietNam"))
         self.assertIn("TH", app.address_regions("Bangkok, Thailand"))
+        self.assertIn('<option value="TH">泰国 · TH</option>', app.PAGE)
+        self.assertIn('<option value="VN">越南 · VN</option>', app.PAGE)
+
+        thailand = sample("180.128.16.0", "TH")
+        thailand["sources"]["rdap"].update(holder="World Internetwork Corporation", holder_address="Bangkok, Thailand")
+        thailand["sources"]["ipinfo"].update(org="AS23932 World Internetwork", asn="AS23932")
+        thailand["sources"]["ping0"]["location"] = "泰国 曼谷"
+        th_grade = grading(thailand)
+        self.assertEqual(th_grade["target_region"], "TH")
+        self.assertIn("泰国", th_grade["status_label"])
+
+        vietnam = sample("14.160.1.1", "VN")
+        vietnam["sources"]["rdap"].update(holder="Vietnam Posts and Telecommunications", holder_address="Ha Noi, Viet Nam")
+        vietnam["sources"]["ipinfo"].update(org="AS45899 VNPT", asn="AS45899")
+        vietnam["sources"]["ping0"]["location"] = "越南 河内"
+        vn_grade = grading(vietnam)
+        self.assertEqual(vn_grade["target_region"], "VN")
+        self.assertIn("越南", vn_grade["status_label"])
 
     def test_parse_ippure_page_text_and_rdap_paste(self):
         import json

@@ -7,7 +7,7 @@ project_dir="$PWD"
 python="$project_dir/.venv/bin/python"
 browser_cache="$project_dir/.venv/ipgo-browsers"
 app_name="ipgo"
-app_version="1.2.32"
+app_version="1.2.33"
 image_name="$app_name-$app_version-arm64.dmg"
 temporary="$(mktemp -d "${TMPDIR:-/tmp}/ipgo-build.XXXXXX")"
 trap 'rm -rf "$temporary"' EXIT
@@ -63,7 +63,7 @@ cat > "$contents/Info.plist" <<PLIST
 ${icon_entry}
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$app_version</string>
-    <key>CFBundleVersion</key><string>35</string>
+    <key>CFBundleVersion</key><string>36</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
